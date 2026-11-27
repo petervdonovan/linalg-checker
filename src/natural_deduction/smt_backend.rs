@@ -8,6 +8,7 @@
 //! local declarations. Contextual facts stay leaves, and finding a proof
 //! leaves recording to the caller.
 use super::*;
+mod formula_size;
 mod quantifier;
 use crate::smt_dt::{
     self, AssumptionRef, ExprDatatype, PremiseUse, ProofDatatype, ProofNode, ProofRule, at_most,
@@ -177,6 +178,17 @@ impl<'a> Query<'a> {
         interpreter: &impl FormulaInterpreter,
         limits: SearchLimits,
         namespace: &str,
+    ) -> Result<Self, SearchError> {
+        Self::build_with_size_constraints(context, conclusion, interpreter, limits, namespace, true)
+    }
+
+    fn build_with_size_constraints(
+        context: &'a ProofContext,
+        conclusion: &Expr<()>,
+        interpreter: &impl FormulaInterpreter,
+        limits: SearchLimits,
+        namespace: &str,
+        size_constraints: bool,
     ) -> Result<Self, SearchError> {
         if limits.timeout_ms == Some(0) {
             return Err(SearchError::InvalidOptions(
@@ -348,6 +360,7 @@ impl<'a> Query<'a> {
                 bounds,
                 limits.max_premises,
                 ambient.len(),
+                size_constraints,
             )?;
             if rules.assumptions.len() > declaration_start {
                 for slot in &slots {

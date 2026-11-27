@@ -3820,3 +3820,109 @@ fn smt_reflexivity_is_slotted_and_can_be_shared() {
         .assert(query.proofs.is_unused(&query.slots[1]).unwrap().not());
     assert_eq!(query.solver.check(), SatResult::Unsat);
 }
+
+#[test]
+fn size_constraints_preserve_shared_conjuncts_at_capacity() {
+    let premise = implication(atom("p"), atom("q"));
+    let goal = and(vec![premise.clone(), premise.clone()]);
+    let c = context(&[premise]);
+    for enabled in [false, true] {
+        for (formula, expected) in [(4, SatResult::Sat), (3, SatResult::Unsat)] {
+            let query = Query::build_with_size_constraints(
+                &c,
+                &goal,
+                &SurfaceInterpreter,
+                quantified_limits(1, formula),
+                &format!("shared_size_{formula}_{enabled}"),
+                enabled,
+            );
+            match query {
+                Ok(query) => {
+                    assert_eq!(query.solver.check(), expected);
+                    if expected == SatResult::Sat {
+                        query.decode(&query.solver.get_model().unwrap()).unwrap();
+                    }
+                }
+                Err(SearchError::NoProofWithinBounds(_)) => assert_eq!(expected, SatResult::Unsat),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "paired unhinted solver timing"]
+fn compare_formula_size_constraint_times() {
+    fn run(case: &str, enabled: bool) {
+        let parse = |tex| crate::from_tex::expr(&ratex_parser::parse(tex).unwrap()).unwrap();
+        let p = atom("p");
+        let q = atom("q");
+        let universal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
+        let (facts, goal, limits) = match case {
+            "rfl" => (
+                vec![],
+                parse("2 = 2"),
+                SearchLimits {
+                    max_premises: 0,
+                    ..quantified_limits(1, 1)
+                },
+            ),
+            "forall_rfl" => (
+                vec![],
+                parse(r"\forall x \in \mathbb{N}, x = x"),
+                quantified_limits(3, 2),
+            ),
+            "forall_elimination" => (
+                vec![implication(q.clone(), universal), q],
+                p,
+                quantified_limits(2, 2),
+            ),
+            "and_introduction" => (
+                vec![p.clone(), q.clone()],
+                and(vec![p, q]),
+                quantified_limits(1, 3),
+            ),
+            "missing_conjunct" => (vec![p.clone()], and(vec![p, q]), quantified_limits(1, 3)),
+            _ => unreachable!(),
+        };
+        let c = context(&facts);
+        let start = std::time::Instant::now();
+        let query = Query::build_with_size_constraints(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            limits,
+            "size_benchmark",
+            enabled,
+        )
+        .unwrap();
+        let build_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = std::time::Instant::now();
+        let status = query.solver.check();
+        let solve_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let reason = if status == SatResult::Unknown {
+            query.solver.get_reason_unknown().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if status == SatResult::Sat {
+            query.decode(&query.solver.get_model().unwrap()).unwrap();
+        }
+        println!("{case},{enabled},{status:?},{reason},{build_ms:.2},{solve_ms:.2}");
+    }
+
+    println!("case,size_constraints,result,reason,build_ms,solve_ms");
+    for case in [
+        "rfl",
+        "forall_rfl",
+        "forall_elimination",
+        "and_introduction",
+        "missing_conjunct",
+    ] {
+        for enabled in [false, true] {
+            std::thread::spawn(move || run(case, enabled))
+                .join()
+                .unwrap();
+        }
+    }
+}

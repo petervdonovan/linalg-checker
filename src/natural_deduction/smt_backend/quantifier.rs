@@ -10,6 +10,7 @@ pub(super) struct Judgment {
     pub(super) value: Datatype,
     pub(super) dependencies: BTreeSet<usize>,
     variables: BTreeSet<Variable>,
+    domain_size: usize,
 }
 
 #[derive(Default)]
@@ -111,14 +112,23 @@ pub(super) fn judgments(
     let mut encoded = std::collections::HashSet::new();
     for (term, ty, variables, dependencies) in rows {
         let value = proofs.judgment(&term, &ty);
-        if traversal.concrete(&term, bounds.term).is_some()
-            && traversal.concrete(&ty, bounds.ty).is_some()
+        if traversal.concrete(&term, bounds.term).is_none() {
+            continue;
+        }
+        if let Some(group) = traversal.concrete(&ty, bounds.ty)
             && encoded.insert(value.clone())
         {
+            let absent = traversal.empty();
+            let domain_size = group
+                .slots
+                .iter()
+                .take_while(|slot| **slot != absent)
+                .count();
             judgments.push(Judgment {
                 value,
                 dependencies,
                 variables,
+                domain_size,
             });
         }
     }
@@ -183,6 +193,7 @@ pub(super) fn constraints(
     bounds: ExpressionLimits,
     max_premises: usize,
     ambient_count: usize,
+    size_constraints: bool,
 ) -> Result<(RuleSet, Vec<Datatype>, Vec<Bool>), SearchError> {
     let n = slots.len();
     let universal_target = expressions
@@ -243,6 +254,15 @@ pub(super) fn constraints(
     }
     allowed.extend(judgments.iter().map(|j| j.value.clone()));
 
+    let mut domain_sizes = Vec::new();
+    if size_constraints {
+        domain_sizes.extend(judgments.iter().map(|judgment| {
+            (
+                &judgment.value,
+                formula_size::Size::concrete(judgment.domain_size),
+            )
+        }));
+    }
     let mut groups = Vec::new();
     for (index, slot) in slots.iter().enumerate() {
         let declaration = proofs.is_case_declaration(slot)?;
@@ -274,6 +294,16 @@ pub(super) fn constraints(
                 .map(|nonce| term.eq(expressions.nonce(nonce)))
                 .collect::<Vec<_>>();
             let type_group = symbolic(ty, local_judgment.clone(), bounds.ty, &mut assertions);
+            if size_constraints && index > 0 {
+                domain_sizes.push((
+                    slot,
+                    formula_size::Size::from_group(
+                        traversal,
+                        &type_group.group,
+                        local_judgment.clone(),
+                    ),
+                ));
+            }
             rules.assumptions.push(Occurrence {
                 available: declaration,
                 bits: formula.occurrence.bits.clone(),
@@ -547,6 +577,31 @@ pub(super) fn constraints(
         ]);
         assertions.push(declaration.eq(Bool::or(&owners)));
         assertions.push(smt_dt::at_most(&owners, 1));
+    }
+    if size_constraints {
+        let formula_sizes = candidates
+            .iter()
+            .map(|(source, formula)| {
+                let available = Bool::and(&[
+                    formula.occurrence.available.clone(),
+                    proofs.has_formula(source)?,
+                ])
+                .simplify();
+                Ok((
+                    *source,
+                    formula_size::Size::from_group(traversal, &formula.group, available),
+                ))
+            })
+            .collect::<Result<Vec<_>, smt_dt::Error>>()?;
+        formula_size::constrain(
+            proofs,
+            slots,
+            &formula_sizes,
+            &domain_sizes,
+            max_premises,
+            expressions.max_finop_arity().unwrap(),
+            &mut assertions,
+        )?;
     }
     for assertion in assertions {
         solver.assert(assertion);

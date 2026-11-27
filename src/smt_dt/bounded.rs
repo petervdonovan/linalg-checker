@@ -756,6 +756,52 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_universal_binder_can_increase_its_dag_size() {
+        let mut codec = ExprDatatype::scoped("opening_size", 2);
+        codec.register_nonces(1);
+        let equality = Expr::new(RawExpr::CmpChain(CmpChain {
+            start: index(0),
+            assertions: vec![(Cmp::Eq, index(0))],
+        }));
+        let shared = Expr::new(RawExpr::LogicChain(crate::LogicChain {
+            start: equality.clone(),
+            assertions: vec![(crate::Logic::Imp, equality)],
+        }));
+        let inner = quantifier(TypeExpr::Nat, shared.clone());
+        let source = codec
+            .encode(&quantifier(TypeExpr::Nat, and(vec![shared, inner.clone()])))
+            .unwrap();
+        let inner = codec.encode(&inner).unwrap();
+        let one = codec.nonce(0);
+        let opened_equality = codec.node(
+            "Compare",
+            &[
+                codec.schema.comparison.encode(Cmp::Eq).unwrap(),
+                one.clone(),
+                one.clone(),
+            ],
+        );
+        let opened_implication = codec
+            .implication(&opened_equality, &opened_equality)
+            .unwrap();
+        let result = codec
+            .finite(Finop::And, &[opened_implication, inner])
+            .unwrap();
+        let (_, _, body) = codec.binder(&source, Finop::Forall).unwrap();
+        assert!(
+            codec
+                .replay_matches(&body.simplify(), &one, &result)
+                .unwrap()
+        );
+
+        let traversal = Traversal::new(&codec, "opening_size.traversal");
+        assert!(traversal.concrete(&source, 6).is_none());
+        assert!(traversal.concrete(&source, 7).is_some());
+        assert!(traversal.concrete(&result, 7).is_none());
+        assert!(traversal.concrete(&result, 8).is_some());
+    }
+
+    #[test]
     fn symbolic_opening_substitutes_through_a_dependent_domain() {
         fn compare(left: Expr<()>, right: Expr<()>) -> Expr<()> {
             Expr::new(RawExpr::CmpChain(CmpChain {

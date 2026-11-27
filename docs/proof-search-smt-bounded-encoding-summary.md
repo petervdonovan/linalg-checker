@@ -24,6 +24,12 @@
       - Up to \(n(m_F+m_t+m_T)\) expression slots and \(O(nb(m_F^2+m_t^2+m_T^2))\) edge and discovery bits across the query
       - One ***expression value*** and one ***occurrence bit*** per relevant nonce per active expression slot, with direct checks for leaves
     - Per eigenvariable rule, check its conclusion and every root of each remaining assumption for nonce escape. Existential elimination also checks freshness against the entire major formula and requires both case-dependency bits false on the major proof. It retains the major dependencies and discharges both case identities from the case proof.
+- **Formula size constraints**
+  - An active slot at index \(k-1\) represents size at least \(k\). The size counts distinct reachable non-leaf datatype values, including list cells. A leaf has size zero.
+  - Guard each comparison by its proof rule and the availability of the groups it reads. A gap \(A \ge B+d\) gives \(B \ge k \Rightarrow A \ge k+d\) for every threshold, including zero. Thresholds above a group's capacity are false.
+  - Conjunction introduction adds at least \(2+i\) slots relative to operand \(i\) in zero-based order. Conjunction elimination and disjunction introduction have a minimum gap of two between the containing formula and the operand. Implication introduction and elimination use a gap of one from the implication to each directly related operand.
+  - The case formula and the result of disjunction or existential elimination have equal size thresholds. A quantified formula has at least one slot beyond the size of its binder-domain type group. Opening a binder can split or merge shared subexpressions, so the size clauses compare only the unchanged structural relationships.
+  - These Boolean consequences preserve the original proof models. They apply in bounded expression mode.
 - **Quantifier representation**
   - One typed binder per variable. Lower universal restrictions to implication and existential restrictions to conjunction inside the relevant binders.
   - Universal elimination and existential introduction take a judgment premise. Its term root supplies the replacement and its type root must be structurally equal to the opened binder domain.
