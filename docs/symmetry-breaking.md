@@ -1598,6 +1598,13 @@ leaves. Each occurrence has an exact lexical depth from its unique path.
 The depth for substitution excludes the opening binder, which still contributes
 to the source formula's scope depth.
 
+A leaf opening therefore gives the quantified formula at least one more slot
+than the opened body, plus the size of the binder domain's judgment DAG when
+available. The binder accounts for the one-slot gap. This bound also applies
+when universal introduction replaces a nonce with different indices at
+different depths. Redundant size clauses compare Boolean active-prefix
+thresholds. Threshold offsets and splits are computed when building the query.
+
 A compound replacement can expand the result tree. In this case, compute one
 transformed value per body occurrence, joining child values along occurrence
 edges. The result formula's separate tree group accounts for every inserted

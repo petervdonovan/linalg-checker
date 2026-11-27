@@ -720,12 +720,13 @@ pub(super) fn constraints(
             })
             .collect::<Result<Vec<_>, smt_dt::Error>>()?;
         formula_size::constrain(
+            expressions,
+            traversal,
             proofs,
             slots,
             &formula_sizes,
             &domain_sizes,
             max_premises,
-            expressions.max_finop_arity().unwrap(),
             &mut assertions,
         )?;
     }

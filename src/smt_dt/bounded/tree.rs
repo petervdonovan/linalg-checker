@@ -2,6 +2,10 @@
 use super::*;
 
 impl Traversal<'_> {
+    pub(crate) fn is_leaf(&self, value: &Datatype) -> Bool {
+        self.compound(&self.wrap(value)).not()
+    }
+
     pub(super) fn concrete_tree(&self, root: &Datatype, capacity: usize) -> Option<Group> {
         let mut group = Group::routed(Vec::new());
         group.concrete = true;

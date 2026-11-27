@@ -1,6 +1,7 @@
 //! Redundant comparisons of the active prefixes of bounded formula groups.
+use crate::Finop;
 use crate::smt_dt::{
-    Error, ProofDatatype, ProofRule,
+    Error, ExprDatatype, ProofDatatype, ProofRule,
     bounded::{Group, Traversal},
 };
 use z3::ast::{Ast, Bool, Datatype};
@@ -44,15 +45,19 @@ impl Size {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn constrain(
+    expressions: &ExprDatatype,
+    traversal: &Traversal<'_>,
     proofs: &ProofDatatype,
     slots: &[Datatype],
     formulas: &[(&Datatype, Size)],
     domains: &[(&Datatype, Size)],
     max_premises: usize,
-    max_finop_arity: usize,
     assertions: &mut Vec<Bool>,
 ) -> Result<(), Error> {
+    let max_finop_arity = expressions.max_finop_arity().unwrap();
+    let trees = traversal.formula_trees();
     // Each proof slot contributes its output group after the contextual sources.
     let outputs = &formulas[formulas.len() - slots.len()..];
     for (slot, (_, result)) in slots.iter().zip(outputs) {
@@ -82,7 +87,23 @@ pub(super) fn constrain(
                 for (position, premise) in premises.iter().enumerate() {
                     // Finite and the first position+1 list cells are proper
                     // ancestors of this operand and outside its subtree.
-                    gap(&and_intro, result, premise, position + 2, assertions);
+                    let distance = if trees {
+                        premises.len() + 1
+                    } else {
+                        position + 2
+                    };
+                    gap(&and_intro, result, premise, distance, assertions);
+                }
+                if trees {
+                    let operands = premises.iter().collect::<Vec<_>>();
+                    sum(
+                        &and_intro,
+                        result,
+                        &operands,
+                        premises.len() + 1,
+                        true,
+                        assertions,
+                    );
                 }
             }
             match premises {
@@ -95,6 +116,30 @@ pub(super) fn constrain(
                             2,
                             assertions,
                         );
+                        if trees {
+                            for (rule_tag, operator, root, larger, smaller) in [
+                                (
+                                    ProofRule::AndElimination,
+                                    Finop::And,
+                                    &largest[0],
+                                    premise,
+                                    result,
+                                ),
+                                (ProofRule::OrIntroduction, Finop::Or, slot, result, premise),
+                            ] {
+                                let guard = rule(rule_tag)?;
+                                let formula = proofs.conclusion(root)?;
+                                for (position, (present, _)) in expressions
+                                    .finop_choices(&formula, operator)?
+                                    .into_iter()
+                                    .enumerate()
+                                    .skip(1)
+                                {
+                                    let at_least = Bool::and(&[guard.clone(), present]);
+                                    gap(&at_least, larger, smaller, position + 2, assertions);
+                                }
+                            }
+                        }
                         gap(
                             &rule(ProofRule::OrIntroduction)?,
                             result,
@@ -115,6 +160,32 @@ pub(super) fn constrain(
                     let implication = rule(ProofRule::ImplicationElimination)?;
                     gap(&implication, major, antecedent, 1, assertions);
                     gap(&implication, major, result, 1, assertions);
+                    if trees {
+                        sum(
+                            &implication,
+                            major,
+                            &[antecedent, result],
+                            1,
+                            true,
+                            assertions,
+                        );
+                        let (witness, _) = proofs.judgment_fields(&largest[1]);
+                        let leaf = traversal.is_leaf(&witness);
+                        quantified_gap(
+                            &Bool::and(&[rule(ProofRule::UniversalElimination)?, leaf.clone()]),
+                            major,
+                            result,
+                            &domain_inputs[1],
+                            assertions,
+                        );
+                        quantified_gap(
+                            &Bool::and(&[rule(ProofRule::ExistentialIntroduction)?, leaf]),
+                            result,
+                            major,
+                            &domain_inputs[1],
+                            assertions,
+                        );
+                    }
                     gap(
                         &rule(ProofRule::UniversalElimination)?,
                         major,
@@ -130,29 +201,45 @@ pub(super) fn constrain(
                         assertions,
                     );
                     if slots.len() >= 2 {
-                        gap(
-                            &rule(ProofRule::UniversalIntroduction)?,
-                            result,
-                            &domain_inputs[0],
-                            1,
-                            assertions,
-                        );
+                        let introduction = rule(ProofRule::UniversalIntroduction)?;
+                        gap(&introduction, result, &domain_inputs[0], 1, assertions);
+                        if trees {
+                            quantified_gap(
+                                &introduction,
+                                result,
+                                antecedent,
+                                &domain_inputs[0],
+                                assertions,
+                            );
+                        }
                     }
                 }
                 _ => (),
             }
             if premises.len() >= 2 && premises.len() - 1 <= max_finop_arity {
                 let elimination = rule(ProofRule::OrElimination)?;
+                if trees {
+                    gap(
+                        &elimination,
+                        &premises[0],
+                        &Size::concrete(0),
+                        premises.len(),
+                        assertions,
+                    );
+                }
                 for case in &premises[1..] {
                     equal(&elimination, result, case, assertions);
                 }
             }
             if slots.len() >= 2
-                && let [major, _, case] = premises
+                && let [major, opened, case] = premises
             {
                 let elimination = rule(ProofRule::ExistentialElimination)?;
                 equal(&elimination, result, case, assertions);
                 gap(&elimination, major, &domain_inputs[1], 1, assertions);
+                if trees {
+                    quantified_gap(&elimination, major, opened, &domain_inputs[1], assertions);
+                }
             }
         }
     }
@@ -202,6 +289,82 @@ fn gap(rule: &Bool, larger: &Size, smaller: &Size, distance: usize, assertions: 
     for (i, threshold) in smaller.thresholds.iter().enumerate() {
         assertions.push(guard.implies(threshold.implies(larger.at_least(i + 1 + distance))));
     }
+}
+
+fn quantified_gap(
+    rule: &Bool,
+    quantified: &Size,
+    body: &Size,
+    domain: &Size,
+    assertions: &mut Vec<Bool>,
+) {
+    // Opening with a leaf preserves the body occurrence count. The judgment's
+    // DAG size is a lower bound on the domain's occurrence count.
+    gap(rule, quantified, body, 1, assertions);
+    sum(rule, quantified, &[body, domain], 1, false, assertions);
+}
+
+fn sum(
+    rule: &Bool,
+    total: &Size,
+    operands: &[&Size],
+    offset: usize,
+    exact: bool,
+    assertions: &mut Vec<Bool>,
+) {
+    let guard = Bool::and(
+        &std::iter::once(rule.clone())
+            .chain(std::iter::once(total.available.clone()))
+            .chain(operands.iter().map(|operand| operand.available.clone()))
+            .collect::<Vec<_>>(),
+    )
+    .simplify();
+    if guard.as_bool() == Some(false) {
+        return;
+    }
+
+    // Retain an overflow threshold. It must be false in the final formula.
+    let limit = total.thresholds.len() + 1;
+    let (last, prefix) = operands.split_last().unwrap();
+    let (mut left, middle) = prefix.split_first().map_or_else(
+        || (Vec::new(), prefix),
+        |(first, middle)| (first.thresholds.clone(), middle),
+    );
+    for operand in middle {
+        left = (1..=limit.min(left.len() + operand.thresholds.len()))
+            .map(|count| {
+                let bit = Bool::fresh_const("formula_partial_size");
+                assertions.push(bit.eq(combined_threshold(&left, &operand.thresholds, count)));
+                bit
+            })
+            .collect();
+    }
+    for count in 1..=limit {
+        let bound = combined_threshold(&left, &last.thresholds, count.saturating_sub(offset));
+        let actual = total.at_least(count);
+        assertions.push(guard.implies(bound.implies(&actual)));
+        if exact && count < limit {
+            assertions.push(guard.implies(actual.implies(bound)));
+        }
+    }
+}
+
+// A sum reaches this threshold iff some split of that threshold is reached
+// by both inputs. All additions and subtractions are host-side indices.
+fn combined_threshold(left: &[Bool], right: &[Bool], count: usize) -> Bool {
+    let at_least = |bits: &[Bool], index: usize| {
+        if index == 0 {
+            Bool::from_bool(true)
+        } else {
+            bits[index - 1].clone()
+        }
+    };
+    Bool::or(
+        &(count.saturating_sub(right.len())..=count.min(left.len()))
+            .map(|i| Bool::and(&[at_least(left, i), at_least(right, count - i)]))
+            .collect::<Vec<_>>(),
+    )
+    .simplify()
 }
 
 fn equal(rule: &Bool, left: &Size, right: &Size, assertions: &mut Vec<Bool>) {
@@ -272,5 +435,80 @@ mod tests {
         }
         assert_eq!(solver.check_assumptions(&[active]), SatResult::Unsat);
         assert_eq!(solver.check(), SatResult::Sat);
+    }
+
+    #[test]
+    fn exact_size_bounds_count_repeated_operands_and_reject_overflow() {
+        let solver = Solver::new_for_logic("QF_DT").unwrap();
+        let present = Bool::fresh_const("operand_size_one");
+        let operand = Size {
+            available: Bool::from_bool(true),
+            thresholds: vec![present.clone()],
+        };
+        let guard = Bool::fresh_const("use_conjunction");
+        let total = Size {
+            available: Bool::from_bool(true),
+            thresholds: (0..6).map(|_| Bool::fresh_const("total_size")).collect(),
+        };
+        let mut assertions = Vec::new();
+        // Three occurrences of the same operand, one node and three list cells.
+        sum(&guard, &total, &[&operand; 3], 4, true, &mut assertions);
+        for assertion in assertions {
+            solver.assert(assertion);
+        }
+        assert_eq!(
+            solver.check_assumptions(&[guard.clone(), present.clone()]),
+            SatResult::Unsat
+        );
+        assert_eq!(
+            solver.check_assumptions(&[guard.not(), present.clone()]),
+            SatResult::Sat
+        );
+        let leaf_case = [guard, present.not()];
+        assert_eq!(solver.check_assumptions(&leaf_case), SatResult::Sat);
+        assert_eq!(
+            solver.check_assumptions(&[
+                leaf_case[0].clone(),
+                leaf_case[1].clone(),
+                total.at_least(4).not()
+            ]),
+            SatResult::Unsat
+        );
+        assert_eq!(
+            solver.check_assumptions(&[
+                leaf_case[0].clone(),
+                leaf_case[1].clone(),
+                total.at_least(5)
+            ]),
+            SatResult::Unsat
+        );
+    }
+
+    #[test]
+    fn quantified_size_uses_the_domain_dag_as_a_lower_bound() {
+        let solver = Solver::new_for_logic("QF_DT").unwrap();
+        let mut assertions = Vec::new();
+        let body = Size::concrete(2);
+        let mut domain = Size::concrete(1);
+        domain.available = Bool::fresh_const("domain_size_available");
+        let small = Bool::fresh_const("short_quantified_formula");
+        let large = Bool::fresh_const("long_quantified_formula");
+        quantified_gap(&small, &Size::concrete(3), &body, &domain, &mut assertions);
+        quantified_gap(&large, &Size::concrete(5), &body, &domain, &mut assertions);
+        for assertion in assertions {
+            solver.assert(assertion);
+        }
+        assert_eq!(
+            solver.check_assumptions(&[small.clone(), domain.available.clone()]),
+            SatResult::Unsat
+        );
+        assert_eq!(
+            solver.check_assumptions(&[small, domain.available.not()]),
+            SatResult::Sat
+        );
+        assert_eq!(
+            solver.check_assumptions(&[large, domain.available]),
+            SatResult::Sat
+        );
     }
 }

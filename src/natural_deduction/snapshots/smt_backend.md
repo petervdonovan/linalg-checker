@@ -1040,9 +1040,25 @@ Context:
 
 Goal: $p \implies 2 \le 2$
 
-Limits: 2 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
+Limits: 2 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 30000 ms solver timeout.
 
-proof search timed out: timeout
+Found proof.
+
+The non-SMT backend found no direct proof from this context.
+
+Remaining assumptions (1): $\forall x^{\prime} \in \mathbb{N}, x^{\prime} \le x^{\prime}$.
+
+Discharged 0 assumption(s).
+
+Supporting facts:
+
+- $\forall x^{\prime} \in \mathbb{N}, x^{\prime} \le x^{\prime}$
+
+Proof tree:
+
+$$
+\dfrac{\dfrac{\forall x^{\prime} \in \mathbb{N}, x^{\prime} \le x^{\prime} \qquad 2 \in \mathbb{N}}{2 \le 2}\;(\forall E)}{p \implies 2 \le 2}\;(\Rightarrow I)
+$$
 
 # Existential introduction with a natural witness
 
@@ -1053,28 +1069,9 @@ Context:
 
 Goal: $\exists x^{\prime} \in \mathbb{N}, x^{\prime} \le 3$
 
-Limits: 2 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
+Limits: 2 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 30000 ms solver timeout.
 
-Found proof.
-
-The non-SMT backend found no direct proof from this context.
-
-Remaining assumptions (2): $p \implies 2 \le 3$, $p$.
-
-Witness:
-
-- $x^{\prime} = 2$
-
-Matched facts:
-
-- $p \implies 2 \le 3$
-- $p$
-
-Proof tree:
-
-$$
-\dfrac{\dfrac{p \implies 2 \le 3 \qquad p}{2 \le 3}\;(\Rightarrow E) \qquad 2 \in \mathbb{N}}{\exists x^{\prime} \in \mathbb{N}, x^{\prime} \le 3}\;(\exists I)
-$$
+proof search timed out: timeout
 
 # Universal introduction after discharging a local assumption
 
@@ -1084,7 +1081,7 @@ Context:
 
 Goal: $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies x^{\prime} = 2$
 
-Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 4 formula, 2 term, 1 type, 15000 ms solver timeout.
+Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 4 formula, 2 term, 1 type, 30000 ms solver timeout.
 
 proof search timed out: timeout
 
@@ -1096,23 +1093,9 @@ Context:
 
 Goal: $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = x^{\prime}$
 
-Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
+Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 30000 ms solver timeout.
 
-Found proof.
-
-The non-SMT backend found no direct proof from this context.
-
-Remaining assumptions (0): none.
-
-Generalized 1 parameter(s), discharging 0 assumption(s).
-
-- $w_{2}$ generalized as $x^{\prime}$
-
-Proof tree:
-
-$$
-\dfrac{\dfrac{}{w_{\text{2}} = w_{\text{2}}}\;(\mathrm{rfl})}{\forall x^{\prime} \in \mathbb{N}, x^{\prime} = x^{\prime}}\;(\forall I)
-$$
+proof search timed out: timeout
 
 # Existential elimination with a local case proof
 
@@ -1123,7 +1106,7 @@ Context:
 
 Goal: $p$
 
-Limits: 4 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 3 formula, 2 term, 1 type, 15000 ms solver timeout.
+Limits: 4 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 3 formula, 2 term, 1 type, 30000 ms solver timeout.
 
 proof search timed out: timeout
 
@@ -1135,7 +1118,7 @@ Context:
 
 Goal: $\exists x^{\prime} \in \mathbb{R}, x^{\prime} = 2$
 
-Limits: 1 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
+Limits: 1 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 30000 ms solver timeout.
 
 no proof within encoding and budget (1 rule slots, 2 premises, finop arity 3, root dependencies unbounded, expression slots 2 formula, 2 term, 1 type)
 

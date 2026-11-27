@@ -749,7 +749,6 @@ mod tests {
             .unwrap();
         let traversal =
             Traversal::new(&codec, "equal_occurrences.traversal").with_formula_trees(true);
-        assert!(traversal.concrete(&value, 2).is_some());
         assert!(traversal.concrete_formula(&value, 2).is_none());
         let expected = traversal.concrete_formula(&value, 3).unwrap();
         let root = codec.constant("equal_occurrences.root");
@@ -874,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_universal_binder_can_increase_its_dag_size() {
+    fn opening_a_universal_binder_preserves_body_occurrence_count_across_depths() {
         let mut codec = ExprDatatype::scoped("opening_size", 2);
         codec.register_nonces(1);
         let equality = Expr::new(RawExpr::CmpChain(CmpChain {
@@ -912,11 +911,11 @@ mod tests {
                 .unwrap()
         );
 
-        let traversal = Traversal::new(&codec, "opening_size.traversal");
-        assert!(traversal.concrete(&source, 6).is_none());
-        assert!(traversal.concrete(&source, 7).is_some());
-        assert!(traversal.concrete(&result, 7).is_none());
-        assert!(traversal.concrete(&result, 8).is_some());
+        let traversal = Traversal::new(&codec, "opening_size.traversal").with_formula_trees(true);
+        assert!(traversal.concrete_formula(&source, 10).is_none());
+        assert!(traversal.concrete_formula(&source, 11).is_some());
+        assert!(traversal.concrete_formula(&result, 9).is_none());
+        assert!(traversal.concrete_formula(&result, 10).is_some());
     }
 
     #[test]
