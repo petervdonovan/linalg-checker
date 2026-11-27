@@ -94,7 +94,9 @@ available without propagating verification qualifications.
 
 Setting `SearchLimits::expressions` enables universal and existential
 introduction and elimination with independently bounded formula, judgment term,
-and judgment type groups. A local declaration consumes a proof slot and its
+and judgment type groups. Formula budgets count non-leaf occurrences, including
+list cells. Judgment budgets count distinct non-leaf values. A local declaration
+consumes a proof slot and its
 owning edge consumes a premise position. The case formula and witness judgment
 have separate dependencies. Existential elimination returns a completed case
 proof with discharge. The typed mode is described in

@@ -1,4 +1,5 @@
-//! Canonical expression DAG coverage, lexical scope and finite substitution.
+//! Canonical expression coverage, lexical scope and finite substitution.
+mod tree;
 use super::*;
 use std::collections::HashSet;
 use z3::{DatatypeAccessor, DatatypeBuilder, ast::Dynamic};
@@ -10,6 +11,7 @@ pub(crate) struct Traversal<'a> {
     nonce_guards: Vec<Bool>,
     kinds: Vec<&'a DatatypeSort>,
     value: DatatypeSort,
+    formula_trees: bool,
 }
 
 struct Case {
@@ -31,6 +33,8 @@ struct Node {
 pub(crate) struct Group {
     pub(crate) slots: Vec<Datatype>,
     children: Vec<[Datatype; ARITY]>,
+    edges: Vec<[Vec<Bool>; ARITY]>,
+    pub(crate) concrete: bool,
 }
 
 impl Group {
@@ -38,6 +42,8 @@ impl Group {
         Self {
             slots,
             children: Vec::new(),
+            edges: Vec::new(),
+            concrete: false,
         }
     }
 }
@@ -62,12 +68,30 @@ impl<'a> Traversal<'a> {
             nonce_guards: Vec::new(),
             kinds,
             value: builder.finish(),
+            formula_trees: false,
         }
     }
 
     pub(crate) fn with_nonces(mut self, guards: Vec<Bool>) -> Self {
         self.nonce_guards = guards;
         self
+    }
+
+    pub(crate) fn with_formula_trees(mut self, enabled: bool) -> Self {
+        self.formula_trees = enabled;
+        self
+    }
+
+    pub(crate) fn formula_trees(&self) -> bool {
+        self.formula_trees
+    }
+
+    pub(crate) fn concrete_formula(&self, root: &Datatype, capacity: usize) -> Option<Group> {
+        if self.formula_trees {
+            self.concrete_tree(root, capacity)
+        } else {
+            self.concrete(root, capacity)
+        }
     }
 
     /// Exact occurrence summaries indexed by nonce slot. Lexical binders
@@ -79,6 +103,9 @@ impl<'a> Traversal<'a> {
         enabled: &Bool,
         constraints: &mut Vec<Bool>,
     ) -> Vec<Bool> {
+        if !group.edges.is_empty() {
+            return self.tree_occurrences(root, group, enabled);
+        }
         let slots = &group.slots;
         let empty = self.empty();
         let children = &group.children;
@@ -361,6 +388,8 @@ impl<'a> Traversal<'a> {
         Group {
             slots,
             children: nodes.into_iter().map(|node| node.children).collect(),
+            edges: Vec::new(),
+            concrete: false,
         }
     }
 
@@ -705,6 +734,95 @@ mod tests {
 
     fn and(values: Vec<Expr<()>>) -> Expr<()> {
         Expr::new(RawExpr::Finop(Finop::And, values))
+    }
+
+    #[test]
+    fn formula_tree_edges_distinguish_equal_occurrences() {
+        let mut codec = ExprDatatype::scoped("equal_occurrences", 0);
+        let leaf = Expr::new(RawExpr::NatLiteral(1));
+        let shared = negation(leaf);
+        let value = codec
+            .encode(&Expr::new(RawExpr::LogicChain(crate::LogicChain {
+                start: shared.clone(),
+                assertions: vec![(crate::Logic::Imp, shared)],
+            })))
+            .unwrap();
+        let traversal =
+            Traversal::new(&codec, "equal_occurrences.traversal").with_formula_trees(true);
+        assert!(traversal.concrete(&value, 2).is_some());
+        assert!(traversal.concrete_formula(&value, 2).is_none());
+        let expected = traversal.concrete_formula(&value, 3).unwrap();
+        let root = codec.constant("equal_occurrences.root");
+        let mut assertions = Vec::new();
+        let group = traversal.symbolic_formula(&root, &Bool::from_bool(true), 3, &mut assertions);
+        let solver = Solver::new_for_logic("QF_DT").unwrap();
+        solver.assert(root.eq(value));
+        for assertion in assertions {
+            solver.assert(assertion);
+        }
+        assert_eq!(solver.check(), z3::SatResult::Sat);
+        let differences = group
+            .edges
+            .iter()
+            .flatten()
+            .flatten()
+            .zip(expected.edges.iter().flatten().flatten())
+            .map(|(edge, expected)| edge.eq(expected).not())
+            .collect::<Vec<_>>();
+        solver.assert(Bool::or(&differences));
+        assert_eq!(solver.check(), z3::SatResult::Unsat);
+    }
+
+    #[test]
+    fn tree_opening_aligns_a_body_below_a_domain_and_nested_binder() {
+        let mut codec = ExprDatatype::scoped("tree_body_rank", 2);
+        let one = Expr::new(RawExpr::NatLiteral(1));
+        let two = Expr::new(RawExpr::NatLiteral(2));
+        let domain = TypeExpr::Matrix(one.clone(), one.clone());
+        let inner = quantifier(TypeExpr::Matrix(index(0), one), negation(index(0)));
+        let source_value = codec
+            .encode(&quantifier(domain, and(vec![negation(index(0)), inner])))
+            .unwrap();
+        let expected = codec
+            .encode(&and(vec![
+                negation(two.clone()),
+                quantifier(
+                    TypeExpr::Matrix(two.clone(), Expr::new(RawExpr::NatLiteral(1))),
+                    negation(index(0)),
+                ),
+            ]))
+            .unwrap();
+        let term = codec.encode(&two).unwrap();
+        let traversal = Traversal::new(&codec, "tree_body_rank.traversal").with_formula_trees(true);
+        let result = codec.constant("tree_body_rank.result");
+        let enabled = Bool::from_bool(true);
+        let (_, _, body) = codec.binder(&source_value, Finop::Forall).unwrap();
+        let body = body.simplify();
+        assert!(codec.replay_matches(&body, &term, &expected).unwrap());
+        let source = traversal.concrete_formula(&source_value, 9).unwrap();
+        let mut assertions = Vec::new();
+        let output = traversal.symbolic_formula(&result, &enabled, 8, &mut assertions);
+        traversal.tree_opening(
+            &enabled,
+            &source,
+            &body,
+            &term,
+            &result,
+            &output,
+            &mut assertions,
+        );
+        let solver = Solver::new_for_logic("QF_DT").unwrap();
+        for assertion in assertions {
+            solver.assert(assertion);
+        }
+        assert_eq!(
+            solver.check_assumptions(&[result.eq(&expected)]),
+            z3::SatResult::Sat
+        );
+        assert_eq!(
+            solver.check_assumptions(&[result.eq(&expected).not()]),
+            z3::SatResult::Unsat
+        );
     }
 
     #[test]

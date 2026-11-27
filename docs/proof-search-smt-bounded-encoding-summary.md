@@ -7,7 +7,7 @@
   - *Bounds* \(n\) proof slots, \(m_F,m_t,m_T\) non-leaf slots per formula, judgment term and judgment type group respectively, proof and expression arities \(a,b\)
   - One ***proof root*** \(r\), one ***dependency bit*** per assumption identity \(a\in\mathcal A\)
   - Both BFS levels use \(E_{i,\ell,j},D_{i,\ell,j}\) per parent, child position, and target slot
-  - Per traversal, active prefix, distinctness, coverage, first-encounter order
+  - Per traversal, active prefix, coverage and BFS order. Value distinctness applies to DAG traversals.
 - **Proof DAG** (one per query)
   - **Proof BFS** (one traversal)
     - ***Edge bits*** and ***discovery bits*** (up to \(an^2\) each)
@@ -22,13 +22,14 @@
       - A universal variable declaration supplies \(y:T\). An existential case declaration supplies both the opened body \(P(w)\) and \(w:T\) with separate assumption identities. A premise use contributes the bit for its selected output. Unused slots disable all three groups.
       - Independent BFS per enabled group, with root and child constructors constrained by position sort, including term-valued dimensions inside types
       - Up to \(n(m_F+m_t+m_T)\) expression slots and \(O(nb(m_F^2+m_t^2+m_T^2))\) edge and discovery bits across the query
-      - One ***expression value*** and one ***occurrence bit*** per relevant nonce per active expression slot, with direct checks for leaves
+      - Formula slots form a tree. A compound child uses the next undiscovered slot even when its value equals an earlier slot. Judgment term and type slots retain structural sharing.
+      - The formula's nonce summary checks its root and the children of every active slot. Judgment occurrence summaries also cover both roots.
     - Per eigenvariable rule, check its conclusion and every root of each remaining assumption for nonce escape. Existential elimination also checks freshness against the entire major formula and requires both case-dependency bits false on the major proof. It retains the major dependencies and discharges both case identities from the case proof.
 - **Formula size constraints**
-  - An active slot at index \(k-1\) represents size at least \(k\). The size counts distinct reachable non-leaf datatype values, including list cells. A leaf has size zero.
+  - An active slot at index \(k-1\) represents size at least \(k\). Formula groups count non-leaf occurrences, including list cells. Judgment groups count distinct non-leaf values. A leaf has size zero.
   - Guard each comparison by its proof rule and the availability of the groups it reads. A gap \(A \ge B+d\) gives \(B \ge k \Rightarrow A \ge k+d\) for every threshold, including zero. Thresholds above a group's capacity are false.
   - Conjunction introduction adds at least \(2+i\) slots relative to operand \(i\) in zero-based order. Conjunction elimination and disjunction introduction have a minimum gap of two between the containing formula and the operand. Implication introduction and elimination use a gap of one from the implication to each directly related operand.
-  - The case formula and the result of disjunction or existential elimination have equal size thresholds. A quantified formula has at least one slot beyond the size of its binder-domain type group. Opening a binder can split or merge shared subexpressions, so the size clauses compare only the unchanged structural relationships.
+  - The case formula and the result of disjunction or existential elimination have equal size thresholds. A quantified formula has at least one slot beyond the size of its binder-domain type group.
   - These Boolean consequences preserve the original proof models. They apply in bounded expression mode.
 - **Quantifier representation**
   - One typed binder per variable. Lower universal restrictions to implication and existential restrictions to conjunction inside the relevant binders.
@@ -36,6 +37,6 @@
 - **Substitution computations** (one per binder opening)
   - One locally closed replacement per opening
     - Local-closure summary per symbolic replacement slot and binder depth
-  - ***Transformed values*** \(u_{j,d}\) (one per relevant source slot and depth, at most \(mD\) for source capacity \(m\) and \(D\) depths)
-  - Relevance guard per source slot and depth
+  - For a leaf replacement, align the body and result in body-local BFS order. Match constructor payloads and child positions, and substitute at leaves according to lexical depth.
+  - For a compound replacement, reconstruct one transformed value per body occurrence. The result group enforces its own formula occurrence bound.
   - One depth-zero result per opening

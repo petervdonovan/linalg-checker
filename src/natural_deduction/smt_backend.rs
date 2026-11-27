@@ -37,8 +37,11 @@ pub struct SearchLimits {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpressionLimits {
+    /// Non-leaf formula occurrences, including list cells.
     pub formula: usize,
+    /// Distinct non-leaf values in a judgment's term.
     pub term: usize,
+    /// Distinct non-leaf values in a judgment's type.
     pub ty: usize,
 }
 #[derive(Debug)]
@@ -189,6 +192,26 @@ impl<'a> Query<'a> {
         limits: SearchLimits,
         namespace: &str,
         size_constraints: bool,
+    ) -> Result<Self, SearchError> {
+        Self::build_with_formula_layout(
+            context,
+            conclusion,
+            interpreter,
+            limits,
+            namespace,
+            size_constraints,
+            true,
+        )
+    }
+
+    fn build_with_formula_layout(
+        context: &'a ProofContext,
+        conclusion: &Expr<()>,
+        interpreter: &impl FormulaInterpreter,
+        limits: SearchLimits,
+        namespace: &str,
+        size_constraints: bool,
+        formula_trees: bool,
     ) -> Result<Self, SearchError> {
         if limits.timeout_ms == Some(0) {
             return Err(SearchError::InvalidOptions(
@@ -343,9 +366,10 @@ impl<'a> Query<'a> {
                 .collect::<Result<Vec<_>, smt_dt::Error>>()?;
             let traversal =
                 smt_dt::bounded::Traversal::new(&expressions, &format!("{namespace}.terms"))
-                    .with_nonces(nonces);
+                    .with_nonces(nonces)
+                    .with_formula_trees(formula_trees);
             let target_group = traversal
-                .concrete(&target, bounds.formula)
+                .concrete_formula(&target, bounds.formula)
                 .ok_or(SearchError::NoProofWithinBounds(limits))?;
             let (rules, allowed_leaves, applications) = quantifier::constraints(
                 &solver,

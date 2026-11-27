@@ -983,9 +983,10 @@ premise-use edge identifies its source and selects an enabled output, either the
 formula or the whole judgment. A judgment premise reads both roots from the same
 source. BFS discovery and slot accounting use only the source proof identity.
 
-Each enabled group runs its own canonical BFS with an active prefix, local
-distinctness and complete child coverage. Its capacity counts distinct reachable
-non-leaf values. A leaf root still supplies an output at capacity zero. Disabled
+Each enabled group runs its own canonical BFS with an active prefix and complete
+child coverage. Formula groups count non-leaf occurrences as described in §16.7.
+Judgment groups count distinct reachable non-leaf values. A leaf root still
+supplies an output at capacity zero. Disabled
 groups have no active slots and their semantic constraints are guarded. Enforce
 the root sort and the sort required by each constructor field throughout the
 traversal. For example, a matrix type has term-valued dimension children, and a
@@ -1097,6 +1098,10 @@ such as identifying a conjunct with a premise conclusion. Quantifier rules
 instead relate a quantified body to an instance. Encode that transformation by
 unrolling a substitution computation over the covered source structure, then
 equate its output with the required result formula.
+
+The slot-and-depth state below describes the DAG reference encoding. The
+formula tree in §16.7 uses the same substitution equations with occurrence
+routing.
 
 #### 16.3.1 State and binder depth
 
@@ -1502,7 +1507,7 @@ Each binder domain is traversed before its body.
 | List node | Head, tail | Zero |
 | Operators, literals with elements, other compound values | Recursive fields in schema order | Zero |
 
-For the expression DAG, include each nonempty recursive list cell as a
+For expression groups, include each nonempty recursive list cell as a
 non-leaf value of its own sort. Keep empty list and atomic constructors as
 leaves. Route every field according to its declared sort. In term positions
 quantified variables can range over Boolean values, so Boolean formulas are
@@ -1520,14 +1525,11 @@ assumption selected as a universal major premise receives a symbolic group for
 substitution routing. Discharged temporary formulas are also covered as
 subformulas of their discharging rule.
 
-Symbolic proof slots share one guarded substitution computation between the
-two quantifier rule alternatives. Proof-premise identity selects the source
-group for universal elimination. The inference conclusion supplies the group
-for existential introduction. When the query root uses existential introduction,
-the target's concrete group supplies the source slots directly. The query
-reconstructs the opened body with the finite constructor equations in §16.3,
-including when the source slots are concrete. Proof replay independently
-performs substitution on the decoded binder representation.
+Proof-premise identity selects the source group for universal elimination. The
+inference conclusion supplies the group for existential introduction. The
+query uses the constructor equations in §16.3 with the occurrence routing
+in §16.7. Proof replay independently performs substitution on the decoded
+binder representation.
 
 Universal introduction and existential elimination use the same constructor
 equations with the nonce supplied by their owned declaration. A declaration
@@ -1577,30 +1579,32 @@ identify BFS or expression-slot count as the bottleneck. The initial design
 prioritizes general structural bounds and equality propagation; further
 representation optimizations should be driven by these measurements.
 
-### 16.7 Possible direction: occurrence-based expression tree slots
+### 16.7 Occurrence-based formula tree slots
 
-A future alternative is to assign expression slots to non-leaf occurrences in a
-tree rather than distinct subexpression values in a DAG. Equal subexpressions at
-different positions would occupy separate slots, so active-slot value
-distinctness would no longer apply. Slot identity and child references would
-need an occurrence-based representation rather than identification by datatype
-equality. This change concerns expression groups; proof slots could remain
-DAG-based.
+Formula slots count non-leaf occurrences. Equal subexpressions at different
+positions occupy separate slots. Proof slots and judgment groups retain DAG
+sharing. At each active compound child position, an asserted edge to slot
+\(j\) requires the destination's value to equal the child value. It also
+requires \(D_{j-1}\land\neg D_j\), where \(D\) is the discovered prefix
+before processing the position. This selects the first unused slot. A leaf
+has no edge. Updating discovery with each edge and processing parents in
+slot order fixes one canonical BFS numbering with one parent per occurrence.
 
-For leaf-to-leaf substitution, the expanded tree retains its non-leaf shape even
-when nested binders cause identical source subexpressions to transform
-differently. If source and result slots are canonically numbered from
-corresponding roots, their indices can then correspond directly: constrain
-matching constructors and child positions, and apply the appropriate
-depth-dependent substitution at leaves. Binder depth still matters, but each
-occurrence has a unique path and context. If the source is a subtree of a larger
-group, its correspondence needs an explicit mapping or separate traversal
-numbering; the enclosing group's indices do not automatically align with the
-result's indices. Leaf-to-compound substitution does not preserve this shape.
+The binder's body edge identifies the body subtree. Filtering the enclosing
+BFS order to that subtree gives its own BFS order. With a leaf replacement,
+match this order to the result slots, require identical constructor payloads
+and compound child positions, and apply the substitution equations at the
+leaves. Each occurrence has an exact lexical depth from its unique path.
+The depth for substitution excludes the opening binder, which still contributes
+to the source formula's scope depth.
 
-Such direct constraints may propagate more efficiently than the general
-transformed-value computation, which should be tested rather than assumed.
-The tradeoff is loss of structural sharing: the bound counts non-leaf
-occurrences, and an expanded tree can be exponentially larger than its DAG.
-This direction is therefore most attractive where formulas have modest sharing
-and shape-preserving substitutions dominate.
+A compound replacement can expand the result tree. In this case, compute one
+transformed value per body occurrence, joining child values along occurrence
+edges. The result formula's separate tree group accounts for every inserted
+occurrence. The proof replay independently checks the resulting formula in
+both cases. This removes the need for the DAG reference implementation's
+state for each pair of slot and binder depth (§16.3).
+
+An expanded formula tree can be exponentially larger than its DAG. The
+paired layout benchmark reports capacities and separates query construction
+from solve time so this cost is visible alongside the substitution change.

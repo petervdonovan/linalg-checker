@@ -81,7 +81,7 @@ pub(super) fn constrain(
                 let and_intro = rule(ProofRule::AndIntroduction)?;
                 for (position, premise) in premises.iter().enumerate() {
                     // Finite and the first position+1 list cells are proper
-                    // ancestors of this operand and absent from its own DAG.
+                    // ancestors of this operand and outside its subtree.
                     gap(&and_intro, result, premise, position + 2, assertions);
                 }
             }

@@ -177,6 +177,27 @@ struct Opening {
     body: Datatype,
     term: Datatype,
     result: Datatype,
+    result_source: Option<Datatype>,
+    binder: Finop,
+}
+
+fn route_output(
+    traversal: &Traversal<'_>,
+    candidates: &[&(&Datatype, FormulaGroup)],
+    selected: &Group,
+    guard: &Bool,
+    source: &Datatype,
+    assertions: &mut Vec<Bool>,
+) {
+    let mut sources = Vec::new();
+    for (candidate, group) in candidates {
+        let matches = source.eq(*candidate);
+        let pick = Bool::and(&[guard.clone(), matches.clone()]);
+        assertions.push(pick.implies(&group.occurrence.available));
+        traversal.route_formula(&pick, selected, &group.group, assertions);
+        sources.push(matches);
+    }
+    assertions.push(guard.implies(Bool::or(&sources)));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,7 +235,7 @@ pub(super) fn constraints(
     };
 
     let symbolic = |root: Datatype, available: Bool, capacity, assertions: &mut Vec<Bool>| {
-        let group = traversal.symbolic(&root, &available, capacity, assertions);
+        let group = traversal.symbolic_formula(&root, &available, capacity, assertions);
         let bits = if freshness {
             traversal.occurrences(&root, &group, &available, assertions)
         } else {
@@ -229,7 +250,7 @@ pub(super) fn constraints(
     for leaf in leaves {
         let root = proofs.conclusion(&leaf.value)?.simplify();
         if leaf.premise.is_some() {
-            if let Some(group) = traversal.concrete(&root, bounds.formula) {
+            if let Some(group) = traversal.concrete_formula(&root, bounds.formula) {
                 allowed.push(leaf.value.clone());
                 candidates.push((
                     &leaf.value,
@@ -293,15 +314,13 @@ pub(super) fn constraints(
             let term_bits = (0..n)
                 .map(|nonce| term.eq(expressions.nonce(nonce)))
                 .collect::<Vec<_>>();
-            let type_group = symbolic(ty, local_judgment.clone(), bounds.ty, &mut assertions);
+            let type_group = traversal.symbolic(&ty, &local_judgment, bounds.ty, &mut assertions);
+            let type_occurrences =
+                traversal.occurrences(&ty, &type_group, &local_judgment, &mut assertions);
             if size_constraints && index > 0 {
                 domain_sizes.push((
                     slot,
-                    formula_size::Size::from_group(
-                        traversal,
-                        &type_group.group,
-                        local_judgment.clone(),
-                    ),
+                    formula_size::Size::from_group(traversal, &type_group, local_judgment.clone()),
                 ));
             }
             rules.assumptions.push(Occurrence {
@@ -312,7 +331,7 @@ pub(super) fn constraints(
                 available: local_judgment,
                 bits: term_bits
                     .iter()
-                    .zip(type_group.occurrence.bits)
+                    .zip(type_occurrences)
                     .map(|(term, ty)| Bool::or(&[term.clone(), ty]))
                     .collect(),
             });
@@ -337,6 +356,23 @@ pub(super) fn constraints(
         let mut owners = Vec::new();
         let mut openings = Vec::new();
         let conclusion = &own_group.root;
+        let premise_candidates = candidates
+            .iter()
+            .filter(|(candidate, _)| {
+                if !traversal.formula_trees() {
+                    return true;
+                }
+                // Every premise is a strict subterm of its inference and of
+                // the root. A root quantifier rule cannot discharge an
+                // ordinary temporary assumption used as a direct premise.
+                *candidate != slot
+                    && *candidate != &slots[0]
+                    && (index != 0
+                        || !leaves
+                            .iter()
+                            .any(|leaf| leaf.premise.is_none() && &leaf.value == *candidate))
+            })
+            .collect::<Vec<_>>();
         let premise_cases = proofs.premise_cases(slot, max_premises.min(3))?;
         let has_local_judgment = n >= 3; // a consuming inference, an owner and a declaration
         let mut application_checks = Vec::new();
@@ -394,6 +430,8 @@ pub(super) fn constraints(
                     body: forall_body,
                     term: term.clone(),
                     result: conclusion.clone(),
+                    result_source: None,
+                    binder: Finop::Forall,
                 });
                 openings.push(Opening {
                     guard: introduction,
@@ -401,6 +439,8 @@ pub(super) fn constraints(
                     body: exists_body,
                     term,
                     result: major,
+                    result_source: Some(premises[0].clone()),
+                    binder: Finop::Exists,
                 });
             }
             if freshness {
@@ -444,6 +484,8 @@ pub(super) fn constraints(
                         body,
                         term,
                         result: proofs.conclusion(&premises[1])?,
+                        result_source: Some(premises[1].clone()),
+                        binder: Finop::Forall,
                     });
                 }
             }
@@ -492,15 +534,81 @@ pub(super) fn constraints(
                 body,
                 term,
                 result: opened_formula,
+                result_source: Some(declaration.clone()),
+                binder: Finop::Exists,
             });
         }
 
         assertions.extend(application_checks);
         openings.retain(|opening| opening.guard.as_bool() != Some(false));
+        if traversal.formula_trees() {
+            let mut symbolic_openings = Vec::new();
+            for opening in openings.drain(..) {
+                let grounded = if let Some(source) = &opening.source {
+                    let mut possible = Vec::new();
+                    for (candidate, group) in &premise_candidates {
+                        let (binder, _, body) = expressions.binder(&group.root, opening.binder)?;
+                        if binder.simplify().as_bool() != Some(false) {
+                            possible.push((source.eq(*candidate), group, body));
+                        }
+                    }
+                    assertions.push(
+                        opening.guard.implies(Bool::or(
+                            &possible
+                                .iter()
+                                .map(|(pick, _, _)| pick.clone())
+                                .collect::<Vec<_>>(),
+                        )),
+                    );
+                    if let [(_, group, body)] = possible.as_slice()
+                        && group.group.concrete
+                    {
+                        Some((&group.group, body.simplify()))
+                    } else if possible.is_empty() {
+                        continue;
+                    } else {
+                        None
+                    }
+                } else if own_group.group.concrete {
+                    Some((&own_group.group, opening.body.simplify()))
+                } else {
+                    None
+                };
+                let Some((source, body)) = grounded else {
+                    symbolic_openings.push(opening);
+                    continue;
+                };
+                let result_group;
+                let output = if let Some(result) = &opening.result_source {
+                    result_group = traversal.routed_result(bounds.formula);
+                    route_output(
+                        traversal,
+                        &premise_candidates,
+                        &result_group,
+                        &opening.guard,
+                        result,
+                        &mut assertions,
+                    );
+                    &result_group
+                } else {
+                    &own_group.group
+                };
+                traversal.tree_opening(
+                    &opening.guard,
+                    source,
+                    &body,
+                    &opening.term,
+                    &opening.result,
+                    output,
+                    &mut assertions,
+                );
+            }
+            openings = symbolic_openings;
+        }
         // An introduction at the root uses the concrete target slots, with
         // the same SMT equations and a symbolic term.
         openings.retain(|opening| {
-            if index == 0 && opening.source.is_none() {
+            if !traversal.formula_trees() && index == 0 && opening.source.is_none() {
                 traversal.opening(
                     &opening.guard,
                     &own_group.group,
@@ -521,40 +629,58 @@ pub(super) fn constraints(
                     .map(|operation| operation.guard.clone())
                     .collect::<Vec<_>>(),
             );
-            let selected = Group::routed(
-                (0..bounds.formula)
-                    .map(|_| traversal.fresh("substitution_source"))
-                    .collect(),
-            );
-            for value in &selected.slots {
-                assertions.push(enabled.not().implies(value.eq(traversal.empty())));
+            let selected = traversal.routed_formula(bounds.formula);
+            let result_group = traversal
+                .formula_trees()
+                .then(|| traversal.routed_result(bounds.formula));
+            traversal.disable_formula(&enabled, &selected, &mut assertions);
+            if let Some(group) = &result_group {
+                traversal.disable_formula(&enabled, group, &mut assertions);
             }
             let mut body = first.body.clone();
             let mut term = first.term.clone();
             let mut result = first.result.clone();
             for opening in &openings {
-                if let Some(source) = &opening.source {
-                    let mut sources = Vec::new();
-                    for (candidate, group) in &candidates {
-                        let matches = source.eq(*candidate);
-                        let pick = Bool::and(&[opening.guard.clone(), matches.clone()]);
-                        assertions.push(pick.implies(&group.occurrence.available));
-                        for (value, source) in selected.slots.iter().zip(&group.group.slots) {
-                            assertions.push(pick.implies(value.eq(source)));
-                        }
-                        sources.push(matches);
+                let mut route = |selected: &Group, source: Option<&Datatype>| {
+                    if let Some(source) = source {
+                        route_output(
+                            traversal,
+                            &premise_candidates,
+                            selected,
+                            &opening.guard,
+                            source,
+                            &mut assertions,
+                        );
+                    } else {
+                        traversal.route_formula(
+                            &opening.guard,
+                            selected,
+                            &own_group.group,
+                            &mut assertions,
+                        );
                     }
-                    assertions.push(opening.guard.implies(Bool::or(&sources)));
-                } else {
-                    for (value, source) in selected.slots.iter().zip(&own_group.group.slots) {
-                        assertions.push(opening.guard.implies(value.eq(source)));
-                    }
+                };
+                route(&selected, opening.source.as_ref());
+                if let Some(group) = &result_group {
+                    route(group, opening.result_source.as_ref());
                 }
                 body = opening.guard.ite(&opening.body, &body);
                 term = opening.guard.ite(&opening.term, &term);
                 result = opening.guard.ite(&opening.result, &result);
             }
-            traversal.opening(&enabled, &selected, &body, &term, &result, &mut assertions);
+            if let Some(group) = &result_group {
+                traversal.tree_opening(
+                    &enabled,
+                    &selected,
+                    &body,
+                    &term,
+                    &result,
+                    group,
+                    &mut assertions,
+                );
+            } else {
+                traversal.opening(&enabled, &selected, &body, &term, &result, &mut assertions);
+            }
         }
 
         let union = Bool::or(&ordinary);

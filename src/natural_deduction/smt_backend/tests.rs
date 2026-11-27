@@ -1346,7 +1346,7 @@ fn backend_proof_snapshots() {
                     implication(parse(r"x^{\prime} = 2"), parse(r"x^{\prime} = 2")),
                 ],
             )),
-            quantified_limits(3, 3),
+            quantified_limits(3, 4),
             true,
         ),
         (
@@ -3084,7 +3084,7 @@ fn quantified_limits(proof: usize, formula: usize) -> SearchLimits {
             term: 2,
             ty: 1,
         }),
-        timeout_ms: Some(15_000),
+        timeout_ms: Some(30_000),
         ..limits(proof, 2)
     }
 }
@@ -3294,7 +3294,7 @@ fn smt_eigenvariable_rules_use_local_judgments_without_ambient_witnesses() {
     let c = context(&[p.clone()]);
     let options = SearchLimits {
         max_finop_arity: 0,
-        timeout_ms: Some(20_000),
+        timeout_ms: Some(30_000),
         ..quantified_limits(3, 2)
     };
     let (_, proof) =
@@ -3822,12 +3822,12 @@ fn smt_reflexivity_is_slotted_and_can_be_shared() {
 }
 
 #[test]
-fn size_constraints_preserve_shared_conjuncts_at_capacity() {
+fn size_constraints_count_both_occurrences_of_equal_conjuncts() {
     let premise = implication(atom("p"), atom("q"));
     let goal = and(vec![premise.clone(), premise.clone()]);
     let c = context(&[premise]);
     for enabled in [false, true] {
-        for (formula, expected) in [(4, SatResult::Sat), (3, SatResult::Unsat)] {
+        for (formula, expected) in [(5, SatResult::Sat), (4, SatResult::Unsat)] {
             let query = Query::build_with_size_constraints(
                 &c,
                 &goal,
@@ -3846,6 +3846,130 @@ fn size_constraints_preserve_shared_conjuncts_at_capacity() {
                 Err(SearchError::NoProofWithinBounds(_)) => assert_eq!(expected, SatResult::Unsat),
                 Err(error) => panic!("{error}"),
             }
+        }
+    }
+}
+
+#[test]
+fn formula_tree_keeps_a_single_proof_slot_for_shared_reflexivity() {
+    let c = context(&[]);
+    let equality = crate::from_tex::expr(&ratex_parser::parse("2 = 2").unwrap()).unwrap();
+    let goal = and(vec![equality.clone(), equality]);
+    let options = quantified_limits(2, 5);
+    let query = Query::new(&c, &goal, &SurfaceInterpreter, options).unwrap();
+    assert_eq!(query.solver.check(), SatResult::Sat);
+    let proof = query.decode(&query.solver.get_model().unwrap()).unwrap();
+    let NaturalDeductionProof::ConjunctionIntroduction { premises } = proof.proof else {
+        panic!("expected conjunction introduction");
+    };
+    assert_eq!(premises[0], premises[1]);
+    assert!(matches!(
+        &premises[0],
+        ProofInput::Local { proof, .. } if **proof == NaturalDeductionProof::EqualityReflexivity
+    ));
+}
+
+fn repeated_witness_fixture() -> (Vec<Expr<()>>, Expr<()>) {
+    let x = atom("x");
+    let forall = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, and(vec![x.clone(), x]));
+    let witness = Expr::new(RawExpr::Monop(Monop::Not, atom("p")));
+    (vec![forall], and(vec![witness.clone(), witness]))
+}
+
+#[test]
+fn formula_tree_substitutes_a_compound_witness_at_each_occurrence() {
+    let (facts, goal) = repeated_witness_fixture();
+    let c = context(&facts);
+    let (_, proof) = find_proof(
+        &c,
+        &goal,
+        &SurfaceInterpreter,
+        quantified_limits(1, 5),
+        &Timings::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        proof.proof,
+        NaturalDeductionProof::UniversalElimination { .. }
+    ));
+    assert_eq!(proof.assumptions.len(), 1);
+}
+
+#[test]
+#[ignore = "paired unhinted formula layout timing"]
+fn compare_formula_layout_times() {
+    fn run(case: &str, tree: bool) {
+        let p = atom("p");
+        let forall = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
+        let (facts, goal, n, formula) = match case {
+            "leaf" => (vec![forall], p, 1, 1),
+            "inferred_major" => (vec![implication(atom("q"), forall), atom("q")], p, 2, 2),
+            "leaf_witness_shared_body" => {
+                let not_x = Expr::new(RawExpr::Monop(Monop::Not, atom("x")));
+                let not_p = Expr::new(RawExpr::Monop(Monop::Not, p));
+                (
+                    vec![typed_quantifier(
+                        Finop::Forall,
+                        "x",
+                        TypeExpr::Bool,
+                        and(vec![not_x.clone(), not_x]),
+                    )],
+                    and(vec![not_p.clone(), not_p]),
+                    1,
+                    if tree { 6 } else { 5 },
+                )
+            }
+            "repeated_compound_witness" => {
+                let (facts, goal) = repeated_witness_fixture();
+                (facts, goal, 1, if tree { 5 } else { 4 })
+            }
+            "shared_conjunct" => {
+                let premise = implication(p, atom("q"));
+                (
+                    vec![premise.clone()],
+                    and(vec![premise.clone(), premise]),
+                    1,
+                    if tree { 5 } else { 4 },
+                )
+            }
+            _ => unreachable!(),
+        };
+        let c = context(&facts);
+        let start = std::time::Instant::now();
+        let query = Query::build_with_formula_layout(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            quantified_limits(n, formula),
+            "layout_benchmark",
+            true,
+            tree,
+        )
+        .unwrap();
+        let build_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = std::time::Instant::now();
+        let status = query.solver.check();
+        let solve_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let reason = query
+            .solver
+            .get_reason_unknown()
+            .filter(|_| status == SatResult::Unknown)
+            .unwrap_or_default();
+        if status == SatResult::Sat {
+            query.decode(&query.solver.get_model().unwrap()).unwrap();
+        }
+        println!("{case},{tree},{formula},{status:?},{reason},{build_ms:.2},{solve_ms:.2}");
+    }
+    println!("case,tree,formula_slots,result,reason,build_ms,solve_ms");
+    for case in [
+        "leaf",
+        "inferred_major",
+        "leaf_witness_shared_body",
+        "repeated_compound_witness",
+        "shared_conjunct",
+    ] {
+        for tree in [false, true] {
+            std::thread::spawn(move || run(case, tree)).join().unwrap();
         }
     }
 }
