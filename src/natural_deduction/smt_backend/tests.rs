@@ -1310,21 +1310,84 @@ fn backend_proof_snapshots() {
             Some(1),
         ),
     ];
-    let mut sections = Vec::new();
-    let mut records = Vec::new();
-    for (name, facts, goal, n, capacity, bound) in cases
+    let parse = |tex| crate::from_tex::expr(&ratex_parser::parse(tex).unwrap()).unwrap();
+    let p = atom("p");
+    let snapshot_quantifier_limits = |formula| SearchLimits {
+        max_finop_arity: 0,
+        expressions: Some(ExpressionLimits {
+            formula,
+            term: 0,
+            ty: 0,
+        }),
+        ..quantified_limits(2, formula)
+    };
+    let quantifier_cases = [
+        (
+            "Universal elimination at a natural number",
+            vec![parse(
+                r"\forall x^{\prime} \in \mathbb{N}, x^{\prime} \leq x^{\prime}",
+            )],
+            implication(p.clone(), parse(r"2 \leq 2")),
+            snapshot_quantifier_limits(2),
+            Some(ProofRule::UniversalElimination),
+        ),
+        (
+            "Existential introduction with a natural witness",
+            vec![implication(p.clone(), parse("2 = 2")), p.clone()],
+            parse(r"\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2"),
+            snapshot_quantifier_limits(2),
+            Some(ProofRule::ExistentialIntroduction),
+        ),
+        (
+            "Existential introduction blocked by the exact type requirement",
+            vec![parse("2 = 2")],
+            parse(r"\exists x^{\prime} \in \mathbb{R}, x^{\prime} = 2"),
+            quantified_limits(1, 2),
+            None,
+        ),
+    ];
+
+    // Accept every matched side condition so failure here demonstrates the
+    // direct backend's inability to find the logical premises.
+    struct PermitInstantiation;
+    impl SideConditionChecker for PermitInstantiation {
+        fn check_instantiation(
+            &mut self,
+            _: &QuantifierSpec,
+            _: &BTreeMap<Variable, Expr<()>>,
+            _: &BTreeSet<(ImplicitDimension, ImplicitDimension)>,
+            _: &[Expr<()>],
+        ) -> SideConditionResult {
+            SideConditionResult::Valid
+        }
+    }
+    let propositional_cases = cases
         .into_iter()
         .chain(disjunction_cases)
         .chain(elimination_cases)
         .chain(application_cases)
+        .map(|(name, facts, goal, n, capacity, bound)| {
+            let search_limits = SearchLimits {
+                max_root_dependencies: bound,
+                ..limits(n, capacity)
+            };
+            (name, facts, goal, search_limits, None)
+        });
+    let mut sections = Vec::new();
+    let mut records = Vec::new();
+    for (name, facts, goal, search_limits, expected_quantifier) in
+        propositional_cases.chain(quantifier_cases)
     {
         let c = context(&facts);
         let timing = Timings::new(name, 0);
-        let search_limits = SearchLimits {
+        let SearchLimits {
+            max_rule_slots: n,
+            max_premises: capacity,
+            max_finop_arity,
             max_root_dependencies: bound,
-            ..limits(n, capacity)
-        };
-        let max_finop_arity = search_limits.max_finop_arity;
+            expressions,
+            ..
+        } = search_limits;
         // Force representative vacuous and shared branches rather than letting
         // the solver choose contextual reuse or separate equal-formula leaves.
         let result = if matches!(name, "Vacuous case discharge" | "Shared case proof") {
@@ -1358,7 +1421,52 @@ fn backend_proof_snapshots() {
         records.push(timing);
         let outcome = match result {
             Ok((_, d)) => {
-                assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
+                if expressions.is_some() {
+                    match (expected_quantifier, &d.proof) {
+                        (
+                            Some(ProofRule::UniversalElimination),
+                            NaturalDeductionProof::ImplicationIntroduction { premise, .. },
+                        ) => assert!(
+                            matches!(
+                                premise,
+                                ProofInput::Local { proof, .. }
+                                    if matches!(proof.as_ref(), NaturalDeductionProof::UniversalElimination { .. })
+                            ),
+                            "{name}"
+                        ),
+                        (
+                            Some(ProofRule::ExistentialIntroduction),
+                            NaturalDeductionProof::ExistentialIntroduction { premises, .. },
+                        ) => assert!(
+                            matches!(
+                                &premises[0],
+                                ProofInput::Local { proof, .. }
+                                    if matches!(proof.as_ref(), NaturalDeductionProof::ImplicationElimination { .. })
+                            ),
+                            "{name}"
+                        ),
+                        (_, proof) => panic!("{name}: unexpected proof {proof:?}"),
+                    }
+                    assert!(
+                        matches!(
+                            follows_from_natural_deduction(
+                                &c,
+                                &goal,
+                                &SurfaceInterpreter,
+                                &mut PermitInstantiation
+                            ),
+                            NaturalDeductionResult::NoMatch { .. }
+                        ),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        d.assumptions,
+                        c.assumptions.keys().copied().collect(),
+                        "{name}"
+                    );
+                } else {
+                    assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
+                }
                 let open = if d.assumptions.is_empty() {
                     "none".to_owned()
                 } else {
@@ -1368,19 +1476,33 @@ fn backend_proof_snapshots() {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
+                let direct_search = if expected_quantifier.is_some() {
+                    "The non-SMT backend found no direct proof from this context.\n\n"
+                } else {
+                    ""
+                };
                 format!(
-                    "Found proof.\n\nRemaining assumptions ({}): {open}.\n\n{}",
+                    "Found proof.\n\n{direct_search}Remaining assumptions ({}): {open}.\n\n{}",
                     d.assumptions.len(),
                     d.proof.details(&goal)
                 )
             }
-            Err(e @ SearchError::NoProofWithinBounds(_)) => e.to_string(),
-            Err(e) => panic!("{e}"),
+            Err(e @ SearchError::NoProofWithinBounds(_)) => {
+                assert!(expected_quantifier.is_none(), "{name}: {e}");
+                e.to_string()
+            }
+            Err(e) => panic!("{name}: {e}"),
         };
         let bound = bound
             .map(|b| b.to_string())
             .unwrap_or_else(|| "unbounded".into());
-        sections.push(format!("# {name}\n\nContext:\n\n{}\n\nGoal: ${}$\n\nLimits: {n} rule slots, {capacity} premises per inference, finop arity {max_finop_arity}, {bound} root dependencies.\n\n{outcome}",if facts.is_empty(){"(empty)".to_owned()}else{facts.iter().map(|e|format!("- ${}$",e.as_latex())).collect::<Vec<_>>().join("\n")},goal.as_latex()));
+        let expression_limits = expressions.map_or_else(String::new, |bounds| {
+            format!(
+                ", expression slots {} formula, {} term, {} type",
+                bounds.formula, bounds.term, bounds.ty,
+            )
+        });
+        sections.push(format!("# {name}\n\nContext:\n\n{}\n\nGoal: ${}$\n\nLimits: {n} rule slots, {capacity} premises per inference, finop arity {max_finop_arity}, {bound} root dependencies{expression_limits}.\n\n{outcome}",if facts.is_empty(){"(empty)".to_owned()}else{facts.iter().map(|e|format!("- ${}$",e.as_latex())).collect::<Vec<_>>().join("\n")},goal.as_latex()));
     }
     let csv = crate::timing::to_csv(records).expect("failed to serialize SMT backend timings");
     std::fs::write(

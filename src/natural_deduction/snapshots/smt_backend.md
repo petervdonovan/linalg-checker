@@ -1041,3 +1041,75 @@ Goal: $q$
 Limits: 1 rule slots, 2 premises per inference, finop arity 3, 1 root dependencies.
 
 no proof within encoding and budget (1 rule slots, 2 premises, finop arity 3, root dependencies 1)
+
+# Universal elimination at a natural number
+
+Context:
+
+- $\forall x^{\prime} \in \mathbb{N}, x^{\prime} \le x^{\prime}$
+
+Goal: $p \implies 2 \le 2$
+
+Limits: 2 rule slots, 2 premises per inference, finop arity 0, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type.
+
+Found proof.
+
+The non-SMT backend found no direct proof from this context.
+
+Remaining assumptions (1): $\forall x^{\prime} \in \mathbb{N}, x^{\prime} \le x^{\prime}$.
+
+Discharged 0 assumption(s).
+
+Supporting facts:
+
+- $\forall x^{\prime} \in \mathbb{N}, x^{\prime} \le x^{\prime}$
+
+Proof tree:
+
+$$
+\dfrac{\dfrac{\forall x^{\prime} \in \mathbb{N}, x^{\prime} \le x^{\prime} \qquad 2 \in \mathbb{N}}{2 \le 2}\;(\forall E)}{p \implies 2 \le 2}\;(\Rightarrow I)
+$$
+
+# Existential introduction with a natural witness
+
+Context:
+
+- $p \implies 2 = 2$
+- $p$
+
+Goal: $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$
+
+Limits: 2 rule slots, 2 premises per inference, finop arity 0, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type.
+
+Found proof.
+
+The non-SMT backend found no direct proof from this context.
+
+Remaining assumptions (2): $p \implies 2 = 2$, $p$.
+
+Witness:
+
+- $x^{\prime} = 2$
+
+Matched facts:
+
+- $p \implies 2 = 2$
+- $p$
+
+Proof tree:
+
+$$
+\dfrac{\dfrac{p \implies 2 = 2 \qquad p}{2 = 2}\;(\Rightarrow E) \qquad 2 \in \mathbb{N}}{\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2}\;(\exists I)
+$$
+
+# Existential introduction blocked by the exact type requirement
+
+Context:
+
+- $2 = 2$
+
+Goal: $\exists x^{\prime} \in \mathbb{R}, x^{\prime} = 2$
+
+Limits: 1 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type.
+
+no proof within encoding and budget (1 rule slots, 2 premises, finop arity 3, root dependencies unbounded, expression slots 2 formula, 2 term, 1 type)
