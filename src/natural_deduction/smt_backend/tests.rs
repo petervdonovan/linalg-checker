@@ -26,6 +26,7 @@ fn limits(n: usize, capacity: usize) -> SearchLimits {
         max_rule_slots: n,
         max_premises: capacity,
         max_finop_arity: 3,
+        expressions: None,
         max_root_dependencies: None,
         timeout_ms: None,
     }
@@ -1950,6 +1951,7 @@ fn nary_elimination_uses_one_premise_and_preserves_the_whole_dependency_set() {
     for (index, goal) in operands.iter().enumerate() {
         let limits = SearchLimits {
             max_finop_arity: 5,
+            expressions: None,
             ..limits(1, 1)
         };
         let (_, d) =
@@ -2039,6 +2041,7 @@ fn elimination_is_immediate_and_requires_a_conjunction() {
             &SurfaceInterpreter,
             SearchLimits {
                 max_finop_arity: 0,
+                expressions: None,
                 ..limits(1, 1)
             },
             &Timings::default()
@@ -2159,6 +2162,7 @@ fn disjunction_introduction_selects_each_nary_operand_without_other_proofs() {
             &SurfaceInterpreter,
             SearchLimits {
                 max_finop_arity: 4,
+                expressions: None,
                 max_root_dependencies: Some(1),
                 ..limits(1, 1)
             },
@@ -2952,4 +2956,222 @@ fn modus_ponens_rejects_malformed_models_and_renders_contextual_leaves() {
             Err(SearchError::InvalidModel(_))
         ));
     }
+}
+
+fn typed_quantifier(op: Finop, name: &str, ty: TypeExpr<()>, body: Expr<()>) -> Expr<()> {
+    let domain = Expr::new(RawExpr::Binop(
+        crate::Binop::ElementOf,
+        atom(name),
+        Expr::new(RawExpr::Type(ty)),
+    ));
+    Expr::new(RawExpr::Finop(op, vec![domain, body]))
+}
+
+fn quantified_limits(proof: usize, formula: usize) -> SearchLimits {
+    SearchLimits {
+        expressions: Some(ExpressionLimits {
+            formula,
+            term: 2,
+            ty: 1,
+        }),
+        timeout_ms: Some(15_000),
+        ..limits(proof, 2)
+    }
+}
+
+#[test]
+fn smt_quantifier_rules_via_find_proof() {
+    let universal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
+    let c = context(&[universal]);
+    let goal = atom("p");
+    let (_, elimination) = find_proof(
+        &c,
+        &goal,
+        &SurfaceInterpreter,
+        quantified_limits(1, 1),
+        &Timings::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        elimination.proof,
+        NaturalDeductionProof::UniversalElimination { .. }
+    ));
+    assert_eq!(elimination.assumptions.len(), 1);
+
+    let c = context(&[goal]);
+    let existential = typed_quantifier(Finop::Exists, "x", TypeExpr::Bool, atom("x"));
+    let (_, introduction) = find_proof(
+        &c,
+        &existential,
+        &SurfaceInterpreter,
+        quantified_limits(1, 1),
+        &Timings::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        introduction.proof,
+        NaturalDeductionProof::ExistentialIntroduction { .. }
+    ));
+    assert_eq!(introduction.assumptions.len(), 1);
+    assert!(matches!(
+        find_proof(
+            &c,
+            &existential,
+            &SurfaceInterpreter,
+            quantified_limits(1, 0),
+            &Timings::default(),
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+}
+
+#[test]
+fn smt_quantifier_opening_uses_an_inference_major_premise_and_exact_types() {
+    let universal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
+    let c = context(&[implication(atom("q"), universal), atom("q")]);
+    let goal = atom("p");
+    let timed = Timings::new(
+        "Symbolic forall elimination after implication elimination",
+        0,
+    );
+    let (_, proof) = find_proof(
+        &c,
+        &goal,
+        &SurfaceInterpreter,
+        quantified_limits(2, 2),
+        &timed,
+    )
+    .unwrap();
+    let NaturalDeductionProof::UniversalElimination { source, .. } = proof.proof else {
+        panic!("expected universal elimination");
+    };
+    assert!(matches!(source, ProofInput::Local { proof, .. }
+        if matches!(*proof, NaturalDeductionProof::ImplicationElimination { .. })));
+    let insufficient = Timings::new(
+        "Insufficient proof slots for symbolic forall elimination",
+        0,
+    );
+    assert!(matches!(
+        find_proof(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            quantified_limits(1, 2),
+            &insufficient,
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+    eprintln!(
+        "{}",
+        crate::timing::to_csv(vec![timed, insufficient]).unwrap()
+    );
+
+    let c = context(&[atom("p")]);
+    let goal = typed_quantifier(Finop::Exists, "x", TypeExpr::Real, atom("p"));
+    assert!(matches!(
+        find_proof(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            quantified_limits(1, 1),
+            &Timings::default(),
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+}
+
+#[test]
+fn smt_quantifier_restrictions_use_opened_propositional_structure() {
+    let p = atom("p");
+    let not_p = Expr::new(RawExpr::Monop(Monop::Not, p.clone()));
+    let bound = atom("x");
+    let mut existential = typed_quantifier(Finop::Exists, "x", TypeExpr::Bool, bound.clone());
+    let RawExpr::Finop(_, fields) = &mut existential.get_mut().unwrap().raw else {
+        unreachable!();
+    };
+    fields.insert(1, Expr::new(RawExpr::Monop(Monop::Not, bound)));
+    // The instance is already available. Both the source body and the opened
+    // instance contain finite list cells which count toward the expression bound.
+    let c = context(&[and(vec![not_p, p.clone()])]);
+    let (_, proof) = find_proof(
+        &c,
+        &existential,
+        &SurfaceInterpreter,
+        quantified_limits(1, 5),
+        &Timings::default(),
+    )
+    .unwrap();
+    let NaturalDeductionProof::ExistentialIntroduction { premises, .. } = proof.proof else {
+        panic!("expected existential introduction");
+    };
+    assert_eq!(premises.len(), 2);
+    assert_eq!(proof.assumptions.len(), 1);
+    assert!(matches!(
+        find_proof(
+            &c,
+            &existential,
+            &SurfaceInterpreter,
+            SearchLimits {
+                max_root_dependencies: Some(0),
+                ..quantified_limits(1, 5)
+            },
+            &Timings::default(),
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+}
+
+#[test]
+fn smt_type_judgment_is_not_a_proof_of_its_membership_formula() {
+    let goal = Expr::new(RawExpr::Binop(
+        crate::Binop::ElementOf,
+        atom("p"),
+        Expr::new(RawExpr::Type(TypeExpr::Bool)),
+    ));
+    let c = context(&[]);
+    let query = Query::new(&c, &goal, &SurfaceInterpreter, quantified_limits(1, 2)).unwrap();
+    let judgment = query
+        .judgments
+        .iter()
+        .find(|j| {
+            let term = query.proofs.judgment_fields(&j.value).0.simplify();
+            query.expressions.surface(&term).unwrap() == atom("p")
+        })
+        .unwrap();
+    query.solver.assert(query.root.eq(&judgment.value));
+    assert_eq!(query.solver.check(), SatResult::Unsat);
+}
+
+#[test]
+fn smt_vacuous_existential_requires_a_judgment_even_with_a_leaf_body() {
+    let p = atom("p");
+    let goal = typed_quantifier(Finop::Exists, "x", TypeExpr::Bool, p.clone());
+    let c = context(&[p]);
+    let bounds = SearchLimits {
+        expressions: Some(ExpressionLimits {
+            formula: 1,
+            term: 0,
+            ty: 0,
+        }),
+        ..quantified_limits(1, 1)
+    };
+    let (_, proof) =
+        find_proof(&c, &goal, &SurfaceInterpreter, bounds, &Timings::default()).unwrap();
+    let NaturalDeductionProof::ExistentialIntroduction { assignments, .. } = proof.proof else {
+        panic!("expected existential introduction");
+    };
+    assert_eq!(assignments.len(), 1);
+    assert!(matches!(
+        find_proof(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            SearchLimits {
+                max_premises: 1,
+                ..bounds
+            },
+            &Timings::default(),
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
 }

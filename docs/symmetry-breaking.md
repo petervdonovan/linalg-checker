@@ -1505,6 +1505,25 @@ admissible terms when the judgment type is Boolean. Inapplicable selectors
 are guarded. Identity fields and literal payloads are checked at the leaves
 or constructors that own them.
 
+#### Bounded search for universal elimination and existential introduction
+
+Set `SearchLimits::expressions` to `Some(ExpressionLimits { formula, term, ty })`
+to select the typed binder schema and the three output budgets. `None` selects
+the propositional backend. Checked contextual formula and judgment outputs are
+represented by host-computed BFS groups under those budgets. A temporary
+assumption selected as a universal major premise receives a symbolic group for
+substitution routing. Discharged temporary formulas are also covered as
+subformulas of their discharging rule.
+
+Symbolic proof slots share one guarded substitution computation between the
+two quantifier rule alternatives. Proof-premise identity selects the source
+group for universal elimination. The inference conclusion supplies the group
+for existential introduction. When the query root uses existential introduction,
+the target's concrete group supplies the source slots directly. The query
+reconstructs the opened body with the finite constructor equations in §16.3,
+including when the source slots are concrete. Proof replay independently
+performs substitution on the decoded binder representation.
+
 Replay existential elimination as a completed case proof with discharge, preserving
 the major premise and the case proof in the decoded evidence.
 

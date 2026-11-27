@@ -115,10 +115,48 @@ pub(super) struct Schema {
     pub finite_lists: Vec<DatatypeSort>,
 }
 impl Schema {
-    pub fn new(ns: &str, max_finop_arity: Option<usize>) -> Self {
+    pub fn new(ns: &str, max_finop_arity: Option<usize>, scoped: bool) -> Self {
         let finite_list = max_finop_arity
             .map(|k| format!("FinopArgs{k}"))
             .unwrap_or_else(|| "ExprList".into());
+        let quantifier_fields: &[(&str, &str)] = if scoped {
+            &[
+                ("operator", "Quantifier"),
+                ("domain", "Type"),
+                ("body", "Expr"),
+            ]
+        } else {
+            &[
+                ("operator", "Quantifier"),
+                ("premises", "ExprList"),
+                ("body", "Expr"),
+            ]
+        };
+        let sequence_fields: &[(&str, &str)] = if scoped {
+            &[
+                ("operator", "SeqOp"),
+                ("from", "Expr"),
+                ("to", "Expr"),
+                ("body", "Expr"),
+            ]
+        } else {
+            &[
+                ("operator", "SeqOp"),
+                ("binder", "Natural"),
+                ("from", "Expr"),
+                ("to", "Expr"),
+                ("body", "Expr"),
+            ]
+        };
+        let comprehension_fields: &[(&str, &str)] = if scoped {
+            &[("domain", "Type"), ("predicate", "Expr")]
+        } else {
+            &[
+                ("binder", "Natural"),
+                ("domain", "Type"),
+                ("predicate", "Expr"),
+            ]
+        };
         let mut definitions = vec![
             builder(
                 ns,
@@ -179,33 +217,10 @@ impl Schema {
                         ],
                     ),
                     ("Implies", &[("left", "Expr"), ("right", "Expr")]),
-                    (
-                        "Quantified",
-                        &[
-                            ("operator", "Quantifier"),
-                            ("premises", "ExprList"),
-                            ("body", "Expr"),
-                        ],
-                    ),
+                    ("Quantified", quantifier_fields),
                     ("SequenceLiteral", &[("elements", "ExprList")]),
-                    (
-                        "SequenceOp",
-                        &[
-                            ("operator", "SeqOp"),
-                            ("binder", "Natural"),
-                            ("from", "Expr"),
-                            ("to", "Expr"),
-                            ("body", "Expr"),
-                        ],
-                    ),
-                    (
-                        "Comprehension",
-                        &[
-                            ("binder", "Natural"),
-                            ("domain", "Type"),
-                            ("predicate", "Expr"),
-                        ],
-                    ),
+                    ("SequenceOp", sequence_fields),
+                    ("Comprehension", comprehension_fields),
                     ("EmptySet", &[]),
                 ],
             ),

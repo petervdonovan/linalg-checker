@@ -25,8 +25,10 @@
 //! // solver.to_smt2() includes the referenced datatype declarations.
 //! ```
 
+pub(crate) mod bounded;
 mod proof;
 mod schema;
+mod scoped;
 pub use proof::{AssumptionRef, ProofDatatype, ProofNode, ProofRule, at_most, selector_child};
 #[cfg(test)]
 mod proof_tests;
@@ -116,21 +118,23 @@ pub struct ExprDatatype {
     schema: Schema,
     variables: Atoms<Variable>,
     dimensions: Atoms<ImplicitDimension>,
+    scoped: bool,
 }
 impl ExprDatatype {
     pub fn new(namespace: &str) -> Self {
-        Self::build(namespace, None)
+        Self::build(namespace, None, false)
     }
     /// Bound every Finite argument list structurally, at every expression depth.
     /// Other list-valued constructs keep their independent representations.
     pub fn with_max_finop_arity(namespace: &str, max: usize) -> Self {
-        Self::build(namespace, Some(max))
+        Self::build(namespace, Some(max), false)
     }
-    fn build(namespace: &str, max_finop_arity: Option<usize>) -> Self {
+    fn build(namespace: &str, max_finop_arity: Option<usize>, scoped: bool) -> Self {
         Self {
-            schema: Schema::new(namespace, max_finop_arity),
+            schema: Schema::new(namespace, max_finop_arity, scoped),
             variables: Atoms::default(),
             dimensions: Atoms::default(),
+            scoped,
         }
     }
     pub fn sort(&self) -> &DatatypeSort {
@@ -367,6 +371,20 @@ impl ExprDatatype {
                 ],
             ),
             RawExpr::Finop(op @ (Finop::Forall | Finop::Exists), values) => {
+                if self.scoped {
+                    let [domain, body] = values.as_slice() else {
+                        return Err(Error::Malformed("expected one typed binder"));
+                    };
+                    let RawExpr::Type(domain) = &domain.raw else {
+                        return Err(Error::Malformed("expected binder domain"));
+                    };
+                    let domain = self.encode_type(domain)?;
+                    let body = self.encode(body)?;
+                    return Ok(self.node(
+                        "Quantified",
+                        &[self.schema.quantifier.encode(*op)?, domain, body],
+                    ));
+                }
                 if values.len() < 2 {
                     return Err(Error::Malformed("quantifier requires premises and a body"));
                 }
@@ -423,28 +441,30 @@ impl ExprDatatype {
                     vec![self.encode(&chain.start)?, self.encode(right)?],
                 )
             }
-            RawExpr::Seqop(op, range, body) => (
-                "SequenceOp",
-                vec![
-                    self.schema.seqop.encode(*op)?,
-                    self.variable(&range.index_variable)?,
+            RawExpr::Seqop(op, range, body) => {
+                let mut fields = vec![self.schema.seqop.encode(*op)?];
+                if !self.scoped {
+                    fields.push(self.variable(&range.index_variable)?);
+                }
+                fields.extend([
                     self.encode(&range.from)?,
                     self.encode(&range.to)?,
                     self.encode(body)?,
-                ],
-            ),
+                ]);
+                ("SequenceOp", fields)
+            }
             RawExpr::SetComprehension {
                 variable,
                 domain,
                 predicate,
-            } => (
-                "Comprehension",
-                vec![
-                    self.variable(variable)?,
-                    self.encode_type(domain)?,
-                    self.encode(predicate)?,
-                ],
-            ),
+            } => {
+                let mut fields = Vec::new();
+                if !self.scoped {
+                    fields.push(self.variable(variable)?);
+                }
+                fields.extend([self.encode_type(domain)?, self.encode(predicate)?]);
+                ("Comprehension", fields)
+            }
             RawExpr::Hole => return Err(Error::Unsupported("hole")),
             RawExpr::Ellipsis => return Err(Error::Unsupported("ellipsis")),
             RawExpr::Triop(..) => return Err(Error::Unsupported("ternary operator")),
@@ -465,7 +485,7 @@ impl ExprDatatype {
         }
         result
     }
-    fn encode_type<M>(&mut self, ty: &TypeExpr<M>) -> Result<Datatype, Error> {
+    pub(crate) fn encode_type<M>(&mut self, ty: &TypeExpr<M>) -> Result<Datatype, Error> {
         let (name, fields) = match ty {
             TypeExpr::Bool => ("BoolType", vec![]),
             TypeExpr::Nat => ("NatType", vec![]),
@@ -550,7 +570,13 @@ impl ExprDatatype {
             }),
             "Quantified" => {
                 let op = self.schema.quantifier.decode(&field(value, 0)?)?;
-                let mut values = self.decode_list(&field(value, 1)?)?;
+                let mut values = if self.scoped {
+                    vec![Expr::new(RawExpr::Type(
+                        self.decode_type(&field(value, 1)?)?,
+                    ))]
+                } else {
+                    self.decode_list(&field(value, 1)?)?
+                };
                 if values.is_empty() {
                     return Err(Error::Malformed("quantifier requires a premise"));
                 }
@@ -566,20 +592,34 @@ impl ExprDatatype {
                 }
                 RawExpr::Finop(Finop::SeqLiteral, values)
             }
-            "SequenceOp" => RawExpr::Seqop(
-                self.schema.seqop.decode(&field(value, 0)?)?,
-                Range {
-                    index_variable: self.read_variable(&field(value, 1)?)?,
-                    from: self.decode(&field(value, 2)?)?,
-                    to: self.decode(&field(value, 3)?)?,
-                },
-                self.decode(&field(value, 4)?)?,
-            ),
-            "Comprehension" => RawExpr::SetComprehension {
-                variable: self.read_variable(&field(value, 0)?)?,
-                domain: self.decode_type(&field(value, 1)?)?,
-                predicate: self.decode(&field(value, 2)?)?,
-            },
+            "SequenceOp" => {
+                let i = if self.scoped { 1 } else { 2 };
+                RawExpr::Seqop(
+                    self.schema.seqop.decode(&field(value, 0)?)?,
+                    Range {
+                        index_variable: if self.scoped {
+                            Variable::new("i")
+                        } else {
+                            self.read_variable(&field(value, 1)?)?
+                        },
+                        from: self.decode(&field(value, i)?)?,
+                        to: self.decode(&field(value, i + 1)?)?,
+                    },
+                    self.decode(&field(value, i + 2)?)?,
+                )
+            }
+            "Comprehension" => {
+                let i = usize::from(!self.scoped);
+                RawExpr::SetComprehension {
+                    variable: if self.scoped {
+                        Variable::new("x")
+                    } else {
+                        self.read_variable(&field(value, 0)?)?
+                    },
+                    domain: self.decode_type(&field(value, i)?)?,
+                    predicate: self.decode(&field(value, i + 1)?)?,
+                }
+            }
             _ => return Err(Error::Malformed("unexpected expression constructor")),
         };
         Ok(Expr::new(raw))
@@ -628,7 +668,7 @@ impl ExprDatatype {
             }
         }
     }
-    fn decode_type(&self, value: &Datatype) -> Result<TypeExpr<()>, Error> {
+    pub(crate) fn decode_type(&self, value: &Datatype) -> Result<TypeExpr<()>, Error> {
         Ok(match tag(value, &self.schema.ty)?.as_str() {
             "BoolType" => TypeExpr::Bool,
             "NatType" => TypeExpr::Nat,

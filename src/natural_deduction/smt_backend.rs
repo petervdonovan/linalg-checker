@@ -4,6 +4,7 @@
 //! reachable non-leaf proof values, numbered in canonical BFS order. Context facts
 //! stay leaves, and finding a proof never commits it to the context.
 use super::*;
+mod quantifier;
 use crate::smt_dt::{
     self, AssumptionRef, ExprDatatype, ProofDatatype, ProofNode, ProofRule, at_most,
 };
@@ -22,10 +23,18 @@ pub struct SearchLimits {
     pub max_premises: usize,
     /// Maximum operands of any encoded Plus, Times, And, or Or at every depth.
     pub max_finop_arity: usize,
+    /// Enables typed quantifier rules with independently bounded output groups.
+    pub expressions: Option<ExpressionLimits>,
     /// Maximum true ambient dependency bits at the root; None is unrestricted.
     pub max_root_dependencies: Option<usize>,
     /// None is unlimited. Some(0) is rejected to avoid Z3's unlimited-zero policy.
     pub timeout_ms: Option<u32>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpressionLimits {
+    pub formula: usize,
+    pub term: usize,
+    pub ty: usize,
 }
 #[derive(Debug)]
 pub enum SearchError {
@@ -43,16 +52,26 @@ impl fmt::Display for SearchError {
             Self::InvalidConclusion(e) => write!(f, "invalid conclusion: {e}"),
             Self::Encoding(e) => e.fmt(f),
             Self::InvalidOptions(s) => write!(f, "invalid search options: {s}"),
-            Self::NoProofWithinBounds(l) => write!(
-                f,
-                "no proof within encoding and budget ({} rule slots, {} premises, finop arity {}, root dependencies {})",
-                l.max_rule_slots,
-                l.max_premises,
-                l.max_finop_arity,
-                l.max_root_dependencies
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "unbounded".into())
-            ),
+            Self::NoProofWithinBounds(l) => {
+                write!(
+                    f,
+                    "no proof within encoding and budget ({} rule slots, {} premises, finop arity {}, root dependencies {}",
+                    l.max_rule_slots,
+                    l.max_premises,
+                    l.max_finop_arity,
+                    l.max_root_dependencies
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unbounded".into()),
+                )?;
+                if let Some(bounds) = l.expressions {
+                    write!(
+                        f,
+                        ", expression slots {} formula, {} term, {} type",
+                        bounds.formula, bounds.term, bounds.ty
+                    )?;
+                }
+                write!(f, ")")
+            }
             Self::Timeout { reason } => write!(f, "proof search timed out: {reason}"),
             Self::Unknown { reason } => write!(f, "proof search returned unknown: {reason}"),
             Self::InvalidModel(s) => write!(f, "invalid proof model: {s}"),
@@ -121,6 +140,8 @@ struct Query<'a> {
     slots: Vec<Datatype>,
     dependencies: Vec<Vec<Bool>>,
     root_dependencies: Vec<Bool>,
+    judgments: Vec<quantifier::Judgment>,
+    quantified_rules: Vec<Bool>,
 }
 impl<'a> Query<'a> {
     fn new(
@@ -170,10 +191,12 @@ impl<'a> Query<'a> {
         let checked = interpreter
             .check(context, conclusion)
             .map_err(SearchError::InvalidConclusion)?;
-        let mut expressions = ExprDatatype::with_max_finop_arity(
-            &format!("{namespace}.expr"),
-            limits.max_finop_arity,
-        );
+        let expression_namespace = format!("{namespace}.expr");
+        let mut expressions = if limits.expressions.is_some() {
+            ExprDatatype::scoped(&expression_namespace, limits.max_finop_arity)
+        } else {
+            ExprDatatype::with_max_finop_arity(&expression_namespace, limits.max_finop_arity)
+        };
         // Generated predicates may use any existing parameter, including names
         // absent from the requested conclusion and currently established facts.
         let mut parameters = context.types.types.keys().cloned().collect::<Vec<_>>();
@@ -182,7 +205,7 @@ impl<'a> Query<'a> {
             expressions.encode(&Expr::<()>::new(RawExpr::Variable(variable)))?;
         }
         let proofs = ProofDatatype::new(&format!("{namespace}.proof"), &expressions);
-        let target = expressions.encode(&checked.meaning())?;
+        let target = expressions.encode_checked(checked.analyzed())?;
         let ambient = context.assumptions.keys().copied().collect::<Vec<_>>();
         let indices = ambient
             .iter()
@@ -192,12 +215,11 @@ impl<'a> Query<'a> {
         let occupied = context.types.types.keys().cloned().collect();
         let mut assumption_formulas = Vec::new();
         for id in &ambient {
-            let formula: Expr<()> = crate::type_resolver::avoid_bound_collisions(
+            let formula = crate::type_resolver::avoid_bound_collisions(
                 context.assumptions[id].formula.analyzed(),
                 &occupied,
-            )
-            .with_default_metadata();
-            assumption_formulas.push(expressions.encode(&formula)?);
+            );
+            assumption_formulas.push(expressions.encode_checked(&formula)?);
         }
         let mut leaves = Vec::new();
         for fact in context.facts() {
@@ -213,11 +235,10 @@ impl<'a> Query<'a> {
                     alternative: None,
                     conjunct: 0,
                 };
-                let meaning: Expr<()> = context
+                let meaning = context
                     .analyzed_view(&premise)
-                    .expect("checked contextual source")
-                    .with_default_metadata();
-                let formula = expressions.encode(&meaning)?;
+                    .expect("checked contextual source");
+                let formula = expressions.encode_checked(&meaning)?;
                 let source = if let Some(id) = premise.assumption {
                     Source::Assumption(AssumptionRef::Ambient(indices[&id] as u64))
                 } else {
@@ -250,8 +271,29 @@ impl<'a> Query<'a> {
                 dependencies: BTreeSet::from([ambient.len() + i]),
             });
         }
-        let solver = Solver::new_for_logic("QF_DT")
-            .ok_or(SearchError::InvalidOptions("QF_DT solver unavailable"))?;
+        let judgments = if let Some(bounds) = limits.expressions {
+            quantifier::judgments(
+                context,
+                &checked,
+                &mut expressions,
+                &proofs,
+                bounds,
+                &indices,
+                namespace,
+            )?
+        } else {
+            Vec::new()
+        };
+        let solver = if limits.expressions.is_some() {
+            z3::Tactic::new("simplify")
+                .and_then(&z3::Tactic::new("propagate-values"))
+                .and_then(&z3::Tactic::new("solve-eqs"))
+                .and_then(&z3::Tactic::new("smt"))
+                .solver()
+        } else {
+            Solver::new_for_logic("QF_DT")
+                .ok_or(SearchError::InvalidOptions("QF_DT solver unavailable"))?
+        };
         if let Some(timeout) = limits.timeout_ms {
             let mut params = Params::new();
             params.set_u32("timeout", timeout);
@@ -261,7 +303,34 @@ impl<'a> Query<'a> {
         let slots = (0..limits.max_rule_slots)
             .map(|i| proofs.constant(format!("{namespace}.slot_{i}")))
             .collect::<Vec<_>>();
-        let leaf_values = leaves.iter().map(|l| l.value.clone()).collect::<Vec<_>>();
+        let quantified_rules;
+        let leaf_values;
+        if let Some(bounds) = limits.expressions {
+            let traversal =
+                smt_dt::bounded::Traversal::new(&expressions, &format!("{namespace}.terms"));
+            let target_group = traversal
+                .concrete(&target, bounds.formula)
+                .ok_or(SearchError::NoProofWithinBounds(limits))?;
+            let (rules, allowed_leaves) = quantifier::constraints(
+                &solver,
+                &expressions,
+                &proofs,
+                &traversal,
+                &target,
+                &target_group,
+                &slots,
+                &leaves,
+                &judgments,
+                bounds.formula,
+                limits.max_premises,
+            )?;
+            quantified_rules = rules;
+            leaf_values = allowed_leaves;
+            solver.assert(proofs.is_judgment(&root)?.not());
+        } else {
+            quantified_rules = Vec::new();
+            leaf_values = leaves.iter().map(|l| l.value.clone()).collect::<Vec<_>>();
+        }
         // Assert the ground target first. Besides constraining search immediately,
         // this lets Z3's benchmark printer declare the expression datatypes before
         // the proof datatypes that refer to them.
@@ -272,7 +341,12 @@ impl<'a> Query<'a> {
             &leaf_values,
             limits.max_premises,
         )?);
-        solver.assert(proofs.rule_constraints(&expressions, &slots, limits.max_premises)?);
+        solver.assert(proofs.rule_constraints_with(
+            &expressions,
+            &slots,
+            limits.max_premises,
+            &quantified_rules,
+        )?);
         let dependencies = slots
             .iter()
             .map(|_| {
@@ -301,6 +375,8 @@ impl<'a> Query<'a> {
             slots,
             dependencies,
             root_dependencies,
+            judgments,
+            quantified_rules,
         };
         query.solver.assert(query.dependency_constraints()?);
         Ok(query)
@@ -312,6 +388,12 @@ impl<'a> Query<'a> {
             .filter(|l| l.dependencies.contains(&assumption))
             .map(|l| value.eq(&l.value))
             .collect::<Vec<_>>();
+        choices.extend(
+            self.judgments
+                .iter()
+                .filter(|j| j.dependencies.contains(&assumption))
+                .map(|j| value.eq(&j.value)),
+        );
         for (slot, bits) in self.slots.iter().zip(&self.dependencies) {
             choices.push(Bool::and(&[
                 value.eq(slot),
@@ -341,7 +423,16 @@ impl<'a> Query<'a> {
                         slot,
                     )?);
                 }
-                let union_case = Bool::and(&[shape.clone(), Bool::or(&union_rules)]);
+                let propositional_union = Bool::and(&[shape.clone(), Bool::or(&union_rules)]);
+                let union_case = if premises.len() == 2 {
+                    self.quantified_rules
+                        .get(i)
+                        .map_or(propositional_union.clone(), |rule| {
+                            Bool::or(&[propositional_union, rule.clone()])
+                        })
+                } else {
+                    propositional_union
+                };
                 for a in 0..self.assumption_formulas.len() {
                     let child_bits = premises
                         .iter()
@@ -481,6 +572,9 @@ impl<'a> Query<'a> {
             .iter()
             .map(|a| self.ambient[*a])
             .collect();
+        derivation
+            .required_variables
+            .extend(decoder.judgment_variables);
         self.context
             .refresh_scopes(&mut derivation, self.checked.free_variables());
         Ok(derivation)
@@ -492,6 +586,7 @@ struct Decoder<'a, 'c> {
     model: &'a z3::Model,
     temporary_ids: BTreeMap<usize, AssumptionId>,
     slot_values: Vec<Datatype>,
+    judgment_variables: BTreeSet<Variable>,
 }
 impl<'a, 'c> Decoder<'a, 'c> {
     fn new(query: &'a Query<'c>, model: &'a z3::Model) -> Result<Self, SearchError> {
@@ -509,6 +604,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
             model,
             temporary_ids: BTreeMap::new(),
             slot_values,
+            judgment_variables: BTreeSet::new(),
         })
     }
     fn evaluate(&self, value: &Datatype) -> Result<Datatype, SearchError> {
@@ -554,6 +650,9 @@ impl<'a, 'c> Decoder<'a, 'c> {
             .inspect(value, &self.query.expressions)
             .map_err(model_error)?;
         let (formula, source) = match node {
+            ProofNode::Judgment { term, ty } => {
+                return quantifier::decode_judgment(self, value, &term, &ty);
+            }
             ProofNode::Unused => return Err(SearchError::InvalidModel("unused proof node".into())),
             ProofNode::Assumption { conclusion, source } => {
                 (conclusion, Source::Assumption(source))
@@ -581,24 +680,52 @@ impl<'a, 'c> Decoder<'a, 'c> {
                 }
                 let mut inputs = Vec::new();
                 let mut child_sets = Vec::new();
-                for child in children {
-                    let (input, set) = self.decode_value(&child, remaining - 1)?;
+                for (position, child) in children.iter().enumerate() {
+                    if self.query.expressions.is_scoped() {
+                        let judgment = position == 1
+                            && matches!(
+                                rule,
+                                ProofRule::UniversalElimination
+                                    | ProofRule::ExistentialIntroduction
+                            );
+                        if self.query.proofs.is_judgment(child)?.simplify().as_bool()
+                            != Some(judgment)
+                        {
+                            return Err(SearchError::InvalidModel(
+                                "incorrect premise output".into(),
+                            ));
+                        }
+                    }
+                    let (input, set) = self.decode_value(child, remaining - 1)?;
                     inputs.push(input);
                     child_sets.push(set);
                 }
                 let meaning = self
                     .query
                     .expressions
-                    .decode(&conclusion)
+                    .surface(&conclusion)
                     .map_err(model_error)?;
-                self.query.context.check(&meaning).map_err(|e| {
-                    SearchError::InvalidModel(format!("ill-typed inference conclusion: {e}"))
-                })?;
+                if !self.query.expressions.is_scoped() {
+                    self.query.context.check(&meaning).map_err(|e| {
+                        SearchError::InvalidModel(format!("ill-typed inference conclusion: {e}"))
+                    })?;
+                }
                 let mut dependencies = child_sets
                     .iter()
                     .flat_map(|s| s.iter().copied())
                     .collect::<BTreeSet<_>>();
                 let proof = match rule {
+                    ProofRule::UniversalElimination | ProofRule::ExistentialIntroduction => {
+                        quantifier::replay(
+                            self.query,
+                            rule,
+                            &conclusion,
+                            &meaning,
+                            &children,
+                            inputs,
+                        )?
+                    }
+
                     ProofRule::AndIntroduction => {
                         if meaning
                             != Expr::new(RawExpr::Finop(
@@ -687,7 +814,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
                                 let formula = self
                                     .query
                                     .expressions
-                                    .decode(&formula)
+                                    .surface(&formula)
                                     .map_err(model_error)?;
                                 if &formula == operand {
                                     let id = self.assumption_id(a);
@@ -765,7 +892,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
                                     id,
                                     self.query
                                         .expressions
-                                        .decode(&formula)
+                                        .surface(&formula)
                                         .map_err(model_error)?,
                                 );
                             }
@@ -806,7 +933,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         let meaning = self
             .query
             .expressions
-            .decode(&formula)
+            .surface(&formula)
             .map_err(model_error)?;
         let dependencies = leaf.dependencies.clone();
         let input = if let Some(premise) = &leaf.premise {
@@ -822,9 +949,11 @@ impl<'a, 'c> Decoder<'a, 'c> {
             }
             input
         } else {
-            self.query.context.check(&meaning).map_err(|e| {
-                SearchError::InvalidModel(format!("invalid temporary formula: {e}"))
-            })?;
+            if !self.query.expressions.is_scoped() {
+                self.query.context.check(&meaning).map_err(|e| {
+                    SearchError::InvalidModel(format!("invalid temporary formula: {e}"))
+                })?;
+            }
             let id = self.assumption_id(*dependencies.iter().next().unwrap());
             ProofInput::local(
                 meaning,
