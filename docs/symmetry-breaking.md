@@ -1461,24 +1461,49 @@ premises remain necessary.
 
 ### 16.6 Implementation and validation plan
 
-1. Extend the proof datatype and budget with existential-assumption and variable
-   declarations;
-   specify owning edges, declaration identities, and ordered structural children.
-2. Lower surface quantifiers to single typed binders and propositional restrictions.
-   Adapt proof BFS to cover declarations and tag premise uses by output. Build the
-   independently bounded formula, term and type groups with sort-directed child coverage.
-3. Measure the representation on existing propositional cases before adding
-   quantifier rules, separating query-construction time from solver time and
-   including both satisfiable and insufficient-budget cases.
-4. Implement transformed-value states, relevance propagation, constructor
-   equations, and leaf substitution with a justified binder-depth bound. Specify
-   replacement local-closure checks and the cost of symbolic source-group selection.
-5. Extend dependencies to all assumption identities and implement exact nonce-
-   occurrence bits and the universal-introduction generalization check. Validate
-   de Bruijn handling, declaration discharge, slot-owned nonces, and scope
-   constraints; then add quantifier rules with explicit instantiation-term and
-   traversal budgets as needed. Establish the interpretation of intermediate
-   expressions and align decoder validation with it.
+1. Specify binder lowering and the ordered expression child relation before
+   allocating proof and expression slots. Use the traversal specification below.
+2. Add the independently bounded formula, term and type groups, and tag premise
+   uses by output. Measure the resulting constraints on existing propositional
+   cases, including satisfiable and insufficient-budget queries. Record query
+   construction and solver time independently.
+3. Implement universal elimination and existential introduction with exact
+   type-judgment premises. For symbolic sources, use transformed-value states
+   with constructor equations, relevance propagation, local-closure checks and
+   a justified binder-depth bound. Measure a quantified source derived in a
+   proof slot as well as a contextual quantified premise.
+4. Add existential case and universal variable declarations, their owning edges
+   and zero-child BFS coverage. Extend the dependency relation to declaration
+   outputs. Use exact nonce-occurrence bits for existential elimination and
+   universal introduction, then implement those rules and independently replay
+   their scope and discharge checks.
+
+#### Binder and child traversal specification
+
+Use a deterministic dependency order for simultaneous declarations. At each
+step choose the first variable in variable order whose domain mentions none
+of the remaining binders. A cyclic domain dependency has no lowering under
+this representation. Put the restrictions under the resulting binder chain.
+Each binder domain is traversed before its body.
+
+| Constructor family | Ordered recursive children | Added binder depth |
+|---|---|---|
+| Typed quantifier | Domain, body | One on the body |
+| Sequence operator | Lower bound, upper bound, body | One on the body |
+| Set comprehension | Domain, predicate | One on the predicate |
+| Dependent sequence type | Element type, length | One on the element type |
+| Matrix type | Row dimension, column dimension | Zero |
+| Set type or type value | Contained type | Zero |
+| List node | Head, tail | Zero |
+| Operators, literals with elements, other compound values | Recursive fields in schema order | Zero |
+
+For the expression DAG, include each nonempty recursive list cell as a
+non-leaf value of its own sort. Keep empty list and atomic constructors as
+leaves. Route every field according to its declared sort. In term positions
+quantified variables can range over Boolean values, so Boolean formulas are
+admissible terms when the judgment type is Boolean. Inapplicable selectors
+are guarded. Identity fields and literal payloads are checked at the leaves
+or constructors that own them.
 
 Replay existential elimination as a completed case proof with discharge, preserving
 the major premise and the case proof in the decoded evidence.
