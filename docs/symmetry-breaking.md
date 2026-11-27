@@ -77,6 +77,11 @@ In particular,
 \operatorname{NonLeaf}(\texttt{null})=\bot.
 \]
 
+The implementation uses slot eligibility in place of physical non-leaf status.
+A zero-premise reflexivity inference occupies a slot. It must be discovered
+before that slot is processed, and processing it leaves discovery unchanged.
+Section 16.2.1 extends the same convention to local declarations.
+
 ### 2.2 Child positions
 
 A **child position** is a pair
@@ -1505,7 +1510,7 @@ admissible terms when the judgment type is Boolean. Inapplicable selectors
 are guarded. Identity fields and literal payloads are checked at the leaves
 or constructors that own them.
 
-#### Bounded search for universal elimination and existential introduction
+#### Bounded search for quantifier rules
 
 Set `SearchLimits::expressions` to `Some(ExpressionLimits { formula, term, ty })`
 to select the typed binder schema and the three output budgets. `None` selects
@@ -1524,8 +1529,13 @@ reconstructs the opened body with the finite constructor equations in §16.3,
 including when the source slots are concrete. Proof replay independently
 performs substitution on the decoded binder representation.
 
-Replay existential elimination as a completed case proof with discharge, preserving
-the major premise and the case proof in the decoded evidence.
+Universal introduction and existential elimination use the same constructor
+equations with the nonce supplied by their owned declaration. A declaration
+uses one proof slot and its tagged premise edges select separate outputs.
+Occurrence summaries check both roots of a retained judgment. Proof replay
+checks ownership, freshness and exact discharge. It records existential
+elimination as a completed case proof with both the major premise and the
+case proof.
 
 Validate each group at its own capacity boundary. Reject disabled-output references
 and judgments assembled from different sources. Exercise both outputs of one case

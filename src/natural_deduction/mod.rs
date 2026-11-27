@@ -59,6 +59,7 @@ pub struct DisjunctionCase {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NaturalDeductionProof {
+    EqualityReflexivity,
     Assumption {
         assumption: AssumptionId,
     },
@@ -99,6 +100,15 @@ pub enum NaturalDeductionProof {
         source: ProofInput,
         assignments: BTreeMap<Variable, Variable>,
         introduced_types: BTreeMap<Variable, TypeExpr<()>>,
+    },
+    /// Closes a local existential case. Recording it adds no witness to the context.
+    ExistentialCaseElimination {
+        source: ProofInput,
+        case: ProofInput,
+        witness: Variable,
+        witness_type: TypeExpr<()>,
+        discharged: BTreeSet<AssumptionId>,
+        discharged_formulas: BTreeMap<AssumptionId, Expr<()>>,
     },
     UniversalElimination {
         source: ProofInput,

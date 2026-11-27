@@ -3,10 +3,14 @@
 //! assumption dependencies. The budget counts distinct
 //! reachable non-leaf proof values, numbered in canonical BFS order. Context facts
 //! stay leaves, and finding a proof never commits it to the context.
+//! Bounded propositional and typed quantifier proof search with exact
+//! assumption dependencies. Canonical BFS counts reachable inferences and
+//! local declarations. Contextual facts stay leaves, and finding a proof
+//! leaves recording to the caller.
 use super::*;
 mod quantifier;
 use crate::smt_dt::{
-    self, AssumptionRef, ExprDatatype, ProofDatatype, ProofNode, ProofRule, at_most,
+    self, AssumptionRef, ExprDatatype, PremiseUse, ProofDatatype, ProofNode, ProofRule, at_most,
 };
 use crate::timing::Timings;
 use std::{cell::Cell, fmt};
@@ -17,7 +21,7 @@ use z3::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchLimits {
-    /// Maximum distinct reachable non-leaf proof values. Shared subproofs count once.
+    /// Maximum distinct reachable inferences and local declarations. Sharing counts once.
     pub max_rule_slots: usize,
     /// Maximum premises at an inference; list cells do not consume slots.
     pub max_premises: usize,
@@ -141,7 +145,8 @@ struct Query<'a> {
     dependencies: Vec<Vec<Bool>>,
     root_dependencies: Vec<Bool>,
     judgments: Vec<quantifier::Judgment>,
-    quantified_rules: Vec<Bool>,
+    quantified_rules: quantifier::RuleSet,
+    declaration_start: usize,
 }
 impl<'a> Query<'a> {
     fn new(
@@ -165,6 +170,7 @@ impl<'a> Query<'a> {
         let namespace = format!("nd_search_{id}");
         Self::build(context, conclusion, interpreter, limits, &namespace)
     }
+
     fn build(
         context: &'a ProofContext,
         conclusion: &Expr<()>,
@@ -285,9 +291,10 @@ impl<'a> Query<'a> {
             Vec::new()
         };
         let solver = if limits.expressions.is_some() {
-            z3::Tactic::new("simplify")
+            let simplify = z3::Tactic::new("simplify")
                 .and_then(&z3::Tactic::new("propagate-values"))
-                .and_then(&z3::Tactic::new("solve-eqs"))
+                .and_then(&z3::Tactic::new("solve-eqs"));
+            z3::Tactic::repeat(&simplify, 4)
                 .and_then(&z3::Tactic::new("smt"))
                 .solver()
         } else {
@@ -303,15 +310,32 @@ impl<'a> Query<'a> {
         let slots = (0..limits.max_rule_slots)
             .map(|i| proofs.constant(format!("{namespace}.slot_{i}")))
             .collect::<Vec<_>>();
+        let declaration_start = assumption_formulas.len();
         let quantified_rules;
+        let quantifier_applications;
         let leaf_values;
         if let Some(bounds) = limits.expressions {
+            expressions.register_nonces(slots.len());
+            let nonces = slots
+                .iter()
+                .map(|slot| {
+                    Ok(Bool::or(&[
+                        proofs.is_variable_declaration(slot)?,
+                        if limits.max_premises >= 3 {
+                            proofs.applies_rule(slot, ProofRule::ExistentialElimination)?
+                        } else {
+                            Bool::from_bool(false)
+                        },
+                    ]))
+                })
+                .collect::<Result<Vec<_>, smt_dt::Error>>()?;
             let traversal =
-                smt_dt::bounded::Traversal::new(&expressions, &format!("{namespace}.terms"));
+                smt_dt::bounded::Traversal::new(&expressions, &format!("{namespace}.terms"))
+                    .with_nonces(nonces);
             let target_group = traversal
                 .concrete(&target, bounds.formula)
                 .ok_or(SearchError::NoProofWithinBounds(limits))?;
-            let (rules, allowed_leaves) = quantifier::constraints(
+            let (rules, allowed_leaves, applications) = quantifier::constraints(
                 &solver,
                 &expressions,
                 &proofs,
@@ -321,14 +345,25 @@ impl<'a> Query<'a> {
                 &slots,
                 &leaves,
                 &judgments,
-                bounds.formula,
+                bounds,
                 limits.max_premises,
+                ambient.len(),
             )?;
+            if rules.assumptions.len() > declaration_start {
+                for slot in &slots {
+                    let formula = proofs.conclusion(slot)?;
+                    // The judgment identity reserves the adjacent index. Its
+                    // two actual roots are selected from the declaration.
+                    assumption_formulas.extend([formula.clone(), formula]);
+                }
+            }
             quantified_rules = rules;
+            quantifier_applications = applications;
             leaf_values = allowed_leaves;
-            solver.assert(proofs.is_judgment(&root)?.not());
+            solver.assert(proofs.has_formula(&root)?);
         } else {
-            quantified_rules = Vec::new();
+            quantified_rules = quantifier::RuleSet::default();
+            quantifier_applications = Vec::new();
             leaf_values = leaves.iter().map(|l| l.value.clone()).collect::<Vec<_>>();
         }
         // Assert the ground target first. Besides constraining search immediately,
@@ -345,7 +380,7 @@ impl<'a> Query<'a> {
             &expressions,
             &slots,
             limits.max_premises,
-            &quantified_rules,
+            &quantifier_applications,
         )?);
         let dependencies = slots
             .iter()
@@ -377,23 +412,75 @@ impl<'a> Query<'a> {
             root_dependencies,
             judgments,
             quantified_rules,
+            declaration_start,
         };
         query.solver.assert(query.dependency_constraints()?);
         Ok(query)
     }
+    fn declaration_identity(&self, slot: usize, output: PremiseUse) -> usize {
+        self.declaration_start + 2 * slot + usize::from(output == PremiseUse::Judgment)
+    }
+
+    fn formula_assumption(&self, assumption: usize) -> bool {
+        assumption < self.declaration_start
+            || (assumption - self.declaration_start).is_multiple_of(2)
+    }
+
     fn dependency(&self, value: &Datatype, assumption: usize) -> Result<Bool, SearchError> {
+        self.output_dependency(value, assumption, PremiseUse::Formula)
+    }
+
+    fn output_dependency(
+        &self,
+        value: &Datatype,
+        assumption: usize,
+        output: PremiseUse,
+    ) -> Result<Bool, SearchError> {
+        if assumption >= self.declaration_start {
+            let slot = &self.slots[(assumption - self.declaration_start) / 2];
+            let mut choices = Vec::new();
+            if self.formula_assumption(assumption) && output == PremiseUse::Formula {
+                choices.push(Bool::and(&[
+                    value.eq(slot),
+                    self.proofs.is_case_declaration(slot)?,
+                ]));
+            }
+            if !self.formula_assumption(assumption) && output == PremiseUse::Judgment {
+                choices.push(Bool::and(&[
+                    value.eq(slot),
+                    Bool::or(&[
+                        self.proofs.is_variable_declaration(slot)?,
+                        self.proofs.is_case_declaration(slot)?,
+                    ]),
+                ]));
+            }
+            if output == PremiseUse::Formula {
+                for (slot, bits) in self.slots.iter().zip(&self.dependencies) {
+                    choices.push(Bool::and(&[
+                        value.eq(slot),
+                        self.proofs.is_inference(slot)?,
+                        bits[assumption].clone(),
+                    ]));
+                }
+            }
+            return Ok(Bool::or(&choices));
+        }
+        if output == PremiseUse::Judgment {
+            return Ok(Bool::or(
+                &self
+                    .judgments
+                    .iter()
+                    .filter(|j| j.dependencies.contains(&assumption))
+                    .map(|j| value.eq(&j.value))
+                    .collect::<Vec<_>>(),
+            ));
+        }
         let mut choices = self
             .leaves
             .iter()
             .filter(|l| l.dependencies.contains(&assumption))
             .map(|l| value.eq(&l.value))
             .collect::<Vec<_>>();
-        choices.extend(
-            self.judgments
-                .iter()
-                .filter(|j| j.dependencies.contains(&assumption))
-                .map(|j| value.eq(&j.value)),
-        );
         for (slot, bits) in self.slots.iter().zip(&self.dependencies) {
             choices.push(Bool::and(&[
                 value.eq(slot),
@@ -406,8 +493,13 @@ impl<'a> Query<'a> {
     fn dependency_constraints(&self) -> Result<Bool, SearchError> {
         let mut constraints = Vec::new();
         for (i, slot) in self.slots.iter().enumerate() {
+            let no_dependencies = Bool::or(&[
+                self.proofs.is_inference(slot)?.not(),
+                self.proofs
+                    .applies_rule(slot, ProofRule::EqualityReflexivity)?,
+            ]);
             for bit in &self.dependencies[i] {
-                constraints.push(self.proofs.is_unused(slot)?.implies(bit.not()));
+                constraints.push(no_dependencies.implies(bit.not()));
             }
             for (shape, premises) in self.proofs.premise_cases(slot, self.limits.max_premises)? {
                 let mut union_rules =
@@ -423,16 +515,7 @@ impl<'a> Query<'a> {
                         slot,
                     )?);
                 }
-                let propositional_union = Bool::and(&[shape.clone(), Bool::or(&union_rules)]);
-                let union_case = if premises.len() == 2 {
-                    self.quantified_rules
-                        .get(i)
-                        .map_or(propositional_union.clone(), |rule| {
-                            Bool::or(&[propositional_union, rule.clone()])
-                        })
-                } else {
-                    propositional_union
-                };
+                let union_case = Bool::and(&[shape.clone(), Bool::or(&union_rules)]);
                 for a in 0..self.assumption_formulas.len() {
                     let child_bits = premises
                         .iter()
@@ -441,6 +524,15 @@ impl<'a> Query<'a> {
                     constraints.push(
                         union_case.implies(self.dependencies[i][a].eq(Bool::or(&child_bits))),
                     );
+                    if premises.len() == 2
+                        && let Some(quantified) = self.quantified_rules.union.get(i)
+                    {
+                        let bits = Bool::or(&[
+                            child_bits[0].clone(),
+                            self.output_dependency(&premises[1], a, PremiseUse::Judgment)?,
+                        ]);
+                        constraints.push(quantified.implies(self.dependencies[i][a].eq(bits)));
+                    }
                 }
                 if premises.len() >= 2 {
                     let case = Bool::and(&[
@@ -460,7 +552,11 @@ impl<'a> Query<'a> {
                         for (premise, (_, operand)) in premises[1..].iter().zip(&operands) {
                             bits.push(Bool::and(&[
                                 self.dependency(premise, a)?,
-                                formula.eq(operand).not(),
+                                if self.formula_assumption(a) {
+                                    formula.eq(operand).not()
+                                } else {
+                                    Bool::from_bool(true)
+                                },
                             ]));
                         }
                         constraints.push(case.implies(self.dependencies[i][a].eq(Bool::or(&bits))));
@@ -495,10 +591,53 @@ impl<'a> Query<'a> {
                     for (a, formula) in self.assumption_formulas.iter().enumerate() {
                         let bit = Bool::and(&[
                             self.dependency(&premises[0], a)?,
-                            formula.eq(&antecedent).not(),
+                            if self.formula_assumption(a) {
+                                formula.eq(&antecedent).not()
+                            } else {
+                                Bool::from_bool(true)
+                            },
                         ]);
                         constraints.push(implication_case.implies(self.dependencies[i][a].eq(bit)));
                     }
+                }
+            }
+        }
+        for (i, owners) in self.quantified_rules.owners.iter().enumerate() {
+            for owner in owners {
+                for (a, occurrence) in self.quantified_rules.assumptions.iter().enumerate() {
+                    let case_identity = if a >= self.declaration_start
+                        && (owner.major.is_some() || !self.formula_assumption(a))
+                    {
+                        owner
+                            .declaration
+                            .eq(&self.slots[(a - self.declaration_start) / 2])
+                    } else {
+                        Bool::from_bool(false)
+                    };
+                    let from_branch =
+                        Bool::and(&[self.dependency(&owner.branch, a)?, case_identity.not()]);
+                    let retained = if let Some(major) = &owner.major {
+                        let from_major = self.dependency(major, a)?;
+                        constraints.push(
+                            Bool::and(&[owner.guard.clone(), case_identity])
+                                .implies(from_major.not()),
+                        );
+                        Bool::or(&[from_branch, from_major])
+                    } else {
+                        from_branch
+                    };
+                    constraints.push(owner.guard.implies(self.dependencies[i][a].eq(&retained)));
+                    let mentions_nonce = Bool::or(
+                        &owner
+                            .nonce_choices
+                            .iter()
+                            .zip(&occurrence.bits)
+                            .map(|(choice, occurs)| Bool::and(&[choice.clone(), occurs.clone()]))
+                            .collect::<Vec<_>>(),
+                    );
+                    constraints.push(Bool::and(&[owner.guard.clone(), retained]).implies(
+                        Bool::and(&[occurrence.available.clone(), mentions_nonce.not()]),
+                    ));
                 }
             }
         }
@@ -526,6 +665,14 @@ impl<'a> Query<'a> {
         }
         let mut decoder = Decoder::new(self, model)?;
         let root = decoder.evaluate(&self.root)?;
+        if self.expressions.is_scoped()
+            && (self.proofs.is_case_declaration(&root)?.simplify().as_bool() == Some(true)
+                || self.proofs.has_formula(&root)?.simplify().as_bool() != Some(true))
+        {
+            return Err(SearchError::InvalidModel(
+                "declaration or judgment at proof root".into(),
+            ));
+        }
         if self.proofs.conclusion(&root)?.simplify() != self.target {
             return Err(SearchError::InvalidModel(
                 "root conclusion differs from requested formula".into(),
@@ -587,10 +734,11 @@ struct Decoder<'a, 'c> {
     temporary_ids: BTreeMap<usize, AssumptionId>,
     slot_values: Vec<Datatype>,
     judgment_variables: BTreeSet<Variable>,
+    owners: BTreeMap<usize, usize>,
 }
 impl<'a, 'c> Decoder<'a, 'c> {
     fn new(query: &'a Query<'c>, model: &'a z3::Model) -> Result<Self, SearchError> {
-        let slot_values = query
+        let slot_values: Vec<Datatype> = query
             .slots
             .iter()
             .map(|v| {
@@ -599,12 +747,18 @@ impl<'a, 'c> Decoder<'a, 'c> {
                     .ok_or_else(|| SearchError::InvalidModel("slot was not evaluated".into()))
             })
             .collect::<Result<_, _>>()?;
+        let owners = if query.expressions.is_scoped() {
+            quantifier::decode_owners(query, &slot_values)?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             query,
             model,
             temporary_ids: BTreeMap::new(),
             slot_values,
             judgment_variables: BTreeSet::new(),
+            owners,
         })
     }
     fn evaluate(&self, value: &Datatype) -> Result<Datatype, SearchError> {
@@ -644,6 +798,25 @@ impl<'a, 'c> Decoder<'a, 'c> {
         value: &Datatype,
         remaining: usize,
     ) -> Result<(ProofInput, BTreeSet<usize>), SearchError> {
+        self.decode_used(value, remaining, PremiseUse::Formula)
+    }
+
+    fn decode_used(
+        &mut self,
+        value: &Datatype,
+        remaining: usize,
+        output: PremiseUse,
+    ) -> Result<(ProofInput, BTreeSet<usize>), SearchError> {
+        if self.query.expressions.is_scoped() {
+            let allowed = match output {
+                PremiseUse::Formula => self.query.proofs.has_formula(value)?,
+                PremiseUse::Judgment => self.query.proofs.has_judgment(value)?,
+                PremiseUse::Owner => Bool::from_bool(false),
+            };
+            if allowed.simplify().as_bool() != Some(true) {
+                return Err(SearchError::InvalidModel("incorrect premise output".into()));
+            }
+        }
         let node = self
             .query
             .proofs
@@ -652,6 +825,25 @@ impl<'a, 'c> Decoder<'a, 'c> {
         let (formula, source) = match node {
             ProofNode::Judgment { term, ty } => {
                 return quantifier::decode_judgment(self, value, &term, &ty);
+            }
+            ProofNode::VariableDeclaration { term, ty } => {
+                let formula = quantifier::judgment_formula(&self.query.expressions, &term, &ty)?;
+                return quantifier::decode_declaration_use(self, value, output, formula);
+            }
+            ProofNode::CaseDeclaration {
+                conclusion,
+                term,
+                ty,
+            } => {
+                let formula = if output == PremiseUse::Judgment {
+                    quantifier::judgment_formula(&self.query.expressions, &term, &ty)?
+                } else {
+                    self.query
+                        .expressions
+                        .surface(&conclusion)
+                        .map_err(model_error)?
+                };
+                return quantifier::decode_declaration_use(self, value, output, formula);
             }
             ProofNode::Unused => return Err(SearchError::InvalidModel("unused proof node".into())),
             ProofNode::Assumption { conclusion, source } => {
@@ -670,33 +862,40 @@ impl<'a, 'c> Decoder<'a, 'c> {
                         "inference depth exceeds slot budget".into(),
                     ));
                 }
-                let children = self
+                let edges = self
                     .query
                     .proofs
-                    .read_premises(&premises, self.query.limits.max_premises)
+                    .read_edges(&premises, self.query.limits.max_premises)
                     .map_err(model_error)?;
-                if children.is_empty() {
-                    return Err(SearchError::InvalidModel("empty inference".into()));
+                if edges.is_empty() != (rule == ProofRule::EqualityReflexivity)
+                    || edges
+                        .iter()
+                        .enumerate()
+                        .any(|(position, (use_as, _))| *use_as != rule.premise_use(position))
+                {
+                    return Err(SearchError::InvalidModel("incorrect premise edges".into()));
+                }
+                let children = edges
+                    .iter()
+                    .map(|(_, value)| value.clone())
+                    .collect::<Vec<_>>();
+                if matches!(
+                    rule,
+                    ProofRule::UniversalIntroduction | ProofRule::ExistentialElimination
+                ) {
+                    return quantifier::decode_owner(
+                        self,
+                        value,
+                        rule,
+                        &conclusion,
+                        &children,
+                        remaining,
+                    );
                 }
                 let mut inputs = Vec::new();
                 let mut child_sets = Vec::new();
-                for (position, child) in children.iter().enumerate() {
-                    if self.query.expressions.is_scoped() {
-                        let judgment = position == 1
-                            && matches!(
-                                rule,
-                                ProofRule::UniversalElimination
-                                    | ProofRule::ExistentialIntroduction
-                            );
-                        if self.query.proofs.is_judgment(child)?.simplify().as_bool()
-                            != Some(judgment)
-                        {
-                            return Err(SearchError::InvalidModel(
-                                "incorrect premise output".into(),
-                            ));
-                        }
-                    }
-                    let (input, set) = self.decode_value(child, remaining - 1)?;
+                for (use_as, child) in edges {
+                    let (input, set) = self.decode_used(&child, remaining - 1, use_as)?;
                     inputs.push(input);
                     child_sets.push(set);
                 }
@@ -715,6 +914,22 @@ impl<'a, 'c> Decoder<'a, 'c> {
                     .flat_map(|s| s.iter().copied())
                     .collect::<BTreeSet<_>>();
                 let proof = match rule {
+                    ProofRule::EqualityReflexivity => {
+                        let (equality, left, right) = self
+                            .query
+                            .expressions
+                            .equality_operands(&conclusion)
+                            .map_err(model_error)?;
+                        if equality.simplify().as_bool() != Some(true)
+                            || left.simplify() != right.simplify()
+                        {
+                            return Err(SearchError::InvalidModel(
+                                "reflexivity requires identical equality operands".into(),
+                            ));
+                        }
+                        NaturalDeductionProof::EqualityReflexivity
+                    }
+
                     ProofRule::UniversalElimination | ProofRule::ExistentialIntroduction => {
                         quantifier::replay(
                             self.query,
@@ -726,6 +941,9 @@ impl<'a, 'c> Decoder<'a, 'c> {
                         )?
                     }
 
+                    ProofRule::UniversalIntroduction | ProofRule::ExistentialElimination => {
+                        unreachable!("handled by owner replay")
+                    }
                     ProofRule::AndIntroduction => {
                         if meaning
                             != Expr::new(RawExpr::Finop(
@@ -810,6 +1028,10 @@ impl<'a, 'c> Decoder<'a, 'c> {
                             let mut discharged = BTreeSet::new();
                             let mut discharged_formulas = BTreeMap::new();
                             for &a in set {
+                                if !self.query.formula_assumption(a) {
+                                    dependencies.insert(a);
+                                    continue;
+                                }
                                 let formula = self.evaluate(&self.query.assumption_formulas[a])?;
                                 let formula = self
                                     .query
@@ -883,6 +1105,9 @@ impl<'a, 'c> Decoder<'a, 'c> {
                         let mut discharged_formulas = BTreeMap::new();
                         let antecedent = self.query.expressions.antecedent(&conclusion)?;
                         for a in dependencies.clone() {
+                            if !self.query.formula_assumption(a) {
+                                continue;
+                            }
                             let formula = self.evaluate(&self.query.assumption_formulas[a])?;
                             if formula == antecedent.simplify() {
                                 dependencies.remove(&a);

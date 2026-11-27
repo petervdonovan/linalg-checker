@@ -11,6 +11,7 @@ fn bullets(expressions: &[Expr<()>]) -> String {
 impl NaturalDeductionProof {
     fn rule_label(&self) -> &'static str {
         match self {
+            Self::EqualityReflexivity => "\\mathrm{rfl}",
             Self::Reuse {
                 kind: ReuseKind::Elaborated,
                 ..
@@ -22,6 +23,7 @@ impl NaturalDeductionProof {
             Self::DisjunctionElimination { .. } => "\\lor E",
             Self::ExistentialIntroduction { .. } => "\\exists I",
             Self::ExistentialElimination { .. } => "\\text{witness opening}",
+            Self::ExistentialCaseElimination { .. } => "\\exists E",
             Self::UniversalIntroduction { .. } => "\\forall I",
             Self::UniversalElimination { .. } => "\\forall E",
             Self::ImplicationIntroduction { .. } => "\\Rightarrow I",
@@ -33,6 +35,10 @@ impl NaturalDeductionProof {
     fn discharged_formulas(&self) -> Vec<(AssumptionId, &Expr<()>)> {
         match self {
             Self::ImplicationIntroduction {
+                discharged_formulas,
+                ..
+            }
+            | Self::ExistentialCaseElimination {
                 discharged_formulas,
                 ..
             }
@@ -82,7 +88,10 @@ impl NaturalDeductionProof {
         let mut seen = BTreeSet::new();
         own.retain(|(id, _)| seen.insert(*id));
         let mut active = ancestors.clone();
-        if !matches!(self, Self::DisjunctionElimination { .. }) {
+        if !matches!(
+            self,
+            Self::DisjunctionElimination { .. } | Self::ExistentialCaseElimination { .. }
+        ) {
             active.extend(own.iter().map(|(id, _)| *id));
         }
         let label = |id: AssumptionId| {
@@ -131,6 +140,14 @@ impl NaturalDeductionProof {
                 }))
                 .collect::<Vec<_>>()
                 .join(" \\qquad ")
+        } else if let Self::ExistentialCaseElimination { source, case, .. } = self {
+            let mut branch_active = active.clone();
+            branch_active.extend(own.iter().map(|(id, _)| *id));
+            format!(
+                "{} \\qquad {}",
+                render_input(source, &active),
+                render_input(case, &branch_active)
+            )
         } else {
             self.inputs()
                 .iter()
@@ -144,6 +161,7 @@ impl NaturalDeductionProof {
             Self::ImplicationIntroduction { .. }
             | Self::UniversalIntroduction { .. }
             | Self::DisjunctionElimination { .. }
+            | Self::ExistentialCaseElimination { .. }
                 if !own.is_empty() =>
             {
                 format!(
@@ -213,6 +231,18 @@ impl NaturalDeductionProof {
                         .map(|(v, e)| format!("- ${} = {}$", v.z3_name(), e.as_latex()))
                         .collect::<Vec<_>>()
                         .join("\n"),
+                    Self::ExistentialCaseElimination {
+                        witness,
+                        witness_type,
+                        ..
+                    } => {
+                        let ty = Expr::new(RawExpr::Type(witness_type.clone()));
+                        format!(
+                            "Closed the case for ${} \\in {}$.",
+                            witness.z3_name(),
+                            ty.as_latex()
+                        )
+                    }
                     Self::UniversalIntroduction {
                         assignments,
                         discharged,

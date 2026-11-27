@@ -29,6 +29,7 @@ pub(crate) mod bounded;
 mod proof;
 mod schema;
 mod scoped;
+pub(crate) use proof::PremiseUse;
 pub use proof::{AssumptionRef, ProofDatatype, ProofNode, ProofRule, at_most, selector_child};
 #[cfg(test)]
 mod proof_tests;
@@ -119,6 +120,7 @@ pub struct ExprDatatype {
     variables: Atoms<Variable>,
     dimensions: Atoms<ImplicitDimension>,
     scoped: bool,
+    nonce_names: Vec<Variable>,
 }
 impl ExprDatatype {
     pub fn new(namespace: &str) -> Self {
@@ -135,6 +137,7 @@ impl ExprDatatype {
             variables: Atoms::default(),
             dimensions: Atoms::default(),
             scoped,
+            nonce_names: Vec::new(),
         }
     }
     pub fn sort(&self) -> &DatatypeSort {
@@ -249,6 +252,34 @@ impl ExprDatatype {
     pub fn read_natural(&self, value: &Datatype) -> Result<u64, Error> {
         self.schema.read_natural(value)
     }
+    /// The operands are meaningful only when the returned equality guard holds.
+    pub(crate) fn equality_operands(
+        &self,
+        expression: &Datatype,
+    ) -> Result<(Bool, Datatype, Datatype), Error> {
+        if expression.get_sort() != self.schema.expr.sort {
+            return Err(Error::WrongSort);
+        }
+        let comparison = self
+            .schema
+            .expr
+            .variants
+            .iter()
+            .find(|variant| variant.constructor.name().ends_with(".Compare"))
+            .unwrap();
+        let select = |index: usize| {
+            comparison.accessors[index]
+                .apply(&[expression])
+                .as_datatype()
+                .unwrap()
+        };
+        let guard = Bool::and(&[
+            comparison.tester.apply(&[expression]).as_bool().unwrap(),
+            select(0).eq(self.schema.comparison.encode(crate::Cmp::Eq)?),
+        ]);
+        Ok((guard, select(1), select(2)))
+    }
+
     pub fn implication(
         &self,
         antecedent: &Datatype,
@@ -508,6 +539,9 @@ impl ExprDatatype {
     pub fn decode(&self, value: &Datatype) -> Result<Expr<()>, Error> {
         let raw = match tag(value, &self.schema.expr)?.as_str() {
             "Var" => RawExpr::Variable(self.read_variable(&field(value, 0)?)?),
+            "Nonce" => {
+                RawExpr::Variable(self.nonce_name(self.read_size(&field(value, 0)?)?)?.clone())
+            }
             "NatLiteral" => RawExpr::NatLiteral(self.schema.read_natural(&field(value, 0)?)?),
             "BoolLiteral" => RawExpr::BoolLiteral(
                 value

@@ -92,6 +92,16 @@ has its own source identity; equal formulas do not erase assumption identities o
 dependency alternatives. Accepted external facts, including likely facts, remain
 available without propagating verification qualifications.
 
+Setting `SearchLimits::expressions` enables universal and existential
+introduction and elimination with independently bounded formula, judgment term,
+and judgment type groups. A local declaration consumes a proof slot and its
+owning edge consumes a premise position. The case formula and witness judgment
+have separate dependencies. Existential elimination returns a completed case
+proof with discharge. The typed mode is described in
+[§16 of the bounded encoding design](../../docs/symmetry-breaking.md#16-bounded-expression-structure-for-quantifier-rules).
+
+The following details describe the propositional configuration.
+
 Ambient assumption leaves carry existing assumption identities; established leaves
 carry contextual derivation references and their recorded dependencies. Temporary
 leaves have query-local identities with symbolic formulas. There are at most as
@@ -106,8 +116,10 @@ zero. Repeated subproofs share a slot; references may point in either index
 direction, and unreachable active slots are forbidden. Guarded child-reference
 and discovery predicates implement `../../docs/symmetry-breaking.md`, using
 O(a n²) constraints for n slots and premise capacity a. No node IDs are added.
-Contextual reuse needs zero slots, even at zero premise capacity. Empty
-introductions are not supported, and conjunction order/nesting are preserved.
+Contextual reuse needs zero slots. At zero premise capacity, reflexivity can
+prove an equality with identical encoded operands in one slot. The rule has
+no dependencies and renders as `rfl`. Conjunction order and nesting are
+preserved.
 
 Each slot and the root have exact Boolean dependency vectors over ambient and
 temporary assumption identities. Conjunction introduction and implication elimination

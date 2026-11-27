@@ -391,16 +391,17 @@ Found proof.
 
 Remaining assumptions (0): none.
 
-Discharged 1 assumption(s).
+Discharged 2 assumption(s).
 
 Discharged assumptions:
 
 - $a_{1}$: $p$
+- $a_{2}$: $p$
 
 Proof tree:
 
 $$
-\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{1}}}{p \land p}\;(\land I)}{p \implies p \land p}\;(\Rightarrow I\,[a_{1}])
+\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{2}}}{p \land p}\;(\land I)}{p \implies p \land p}\;(\Rightarrow I\,[a_{1},a_{2}])
 $$
 
 # Vacuous inner discharge
@@ -842,7 +843,7 @@ $$
 \dfrac{p \lor q \lor p \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1}) \qquad \dfrac{\left[q \lor p\right]^{a_{2}} \qquad \dfrac{\left[q\right]^{a_{3}}}{p \lor q}\;(\lor I_{2}) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1})}{p \lor q}\;(\lor E\,[a_{3},a_{1}])}{p \lor q}\;(\lor E\,[a_{1},a_{2}])
 $$
 
-# Shared case proof
+# Repeated disjuncts
 
 Context:
 
@@ -862,6 +863,7 @@ Remaining assumptions (1): $p \lor p$.
 Discharged assumptions:
 
 - $a_{1}$: $p$
+- $a_{2}$: $p$
 
 Supporting facts:
 
@@ -870,10 +872,10 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{p \lor p \qquad \left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{1}}}{p}\;(\lor E\,[a_{1}])
+\dfrac{p \lor p \qquad \left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{2}}}{p}\;(\lor E\,[a_{1},a_{2}])
 $$
 
-# Vacuous case discharge
+# Case conclusion already in context
 
 Context:
 
@@ -886,21 +888,9 @@ Limits: 1 rule slots, 3 premises per inference, finop arity 3, unbounded root de
 
 Found proof.
 
-Remaining assumptions (2): $p \lor q$, $r$.
+Remaining assumptions (1): $r$.
 
-- Case 1 ($p$): discharged 0 assumption(s) (vacuous discharge).
-- Case 2 ($q$): discharged 0 assumption(s) (vacuous discharge).
-
-Supporting facts:
-
-- $p \lor q$
-- $r$
-
-Proof tree:
-
-$$
-\dfrac{p \lor q \qquad r \qquad r}{r}\;(\lor E)
-$$
+This statement is already established in the current context.
 
 # Case analysis retains source dependencies
 
@@ -1050,7 +1040,7 @@ Context:
 
 Goal: $p \implies 2 \le 2$
 
-Limits: 2 rule slots, 2 premises per inference, finop arity 0, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type.
+Limits: 2 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
 
 Found proof.
 
@@ -1074,33 +1064,51 @@ $$
 
 Context:
 
-- $p \implies 2 = 2$
+- $p \implies 2 \le 3$
 - $p$
 
-Goal: $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$
+Goal: $\exists x^{\prime} \in \mathbb{N}, x^{\prime} \le 3$
 
-Limits: 2 rule slots, 2 premises per inference, finop arity 0, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type.
+Limits: 2 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
 
-Found proof.
+proof search timed out: timeout
 
-The non-SMT backend found no direct proof from this context.
+# Universal introduction after discharging a local assumption
 
-Remaining assumptions (2): $p \implies 2 = 2$, $p$.
+Context:
 
-Witness:
+(empty)
 
-- $x^{\prime} = 2$
+Goal: $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies x^{\prime} = 2$
 
-Matched facts:
+Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 3 formula, 2 term, 1 type, 15000 ms solver timeout.
 
-- $p \implies 2 = 2$
-- $p$
+proof search timed out: timeout
 
-Proof tree:
+# Universal reflexivity
 
-$$
-\dfrac{\dfrac{p \implies 2 = 2 \qquad p}{2 = 2}\;(\Rightarrow E) \qquad 2 \in \mathbb{N}}{\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2}\;(\exists I)
-$$
+Context:
+
+(empty)
+
+Goal: $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = x^{\prime}$
+
+Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
+
+proof search timed out: timeout
+
+# Existential elimination with a local case proof
+
+Context:
+
+- $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$
+- $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies p$
+
+Goal: $p$
+
+Limits: 4 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 3 formula, 2 term, 1 type, 15000 ms solver timeout.
+
+proof search timed out: timeout
 
 # Existential introduction blocked by the exact type requirement
 
@@ -1110,6 +1118,28 @@ Context:
 
 Goal: $\exists x^{\prime} \in \mathbb{R}, x^{\prime} = 2$
 
-Limits: 1 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type.
+Limits: 1 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 2 term, 1 type, 15000 ms solver timeout.
 
 no proof within encoding and budget (1 rule slots, 2 premises, finop arity 3, root dependencies unbounded, expression slots 2 formula, 2 term, 1 type)
+
+# Equality reflexivity with no premises
+
+Context:
+
+(empty)
+
+Goal: $2 = 2$
+
+Limits: 1 rule slots, 0 premises per inference, finop arity 3, unbounded root dependencies.
+
+Found proof.
+
+Remaining assumptions (0): none.
+
+
+
+Proof tree:
+
+$$
+\dfrac{}{2 = 2}\;(\mathrm{rfl})
+$$

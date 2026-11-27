@@ -157,6 +157,63 @@ impl Schema {
                 ("predicate", "Expr"),
             ]
         };
+        let expression = builder(
+            ns,
+            "Expr",
+            &[
+                ("Var", &[("id", "Natural")]),
+                ("NatLiteral", &[("value", "Natural")]),
+                ("BoolLiteral", &[("value", "Bool")]),
+                ("TypeValue", &[("value", "Type")]),
+                ("Implicit", &[("id", "Natural")]),
+                ("Bound", &[("index", "Natural")]),
+                ("Identity", &[("dimension", "Natural")]),
+                ("Zero", &[("rows", "Natural"), ("cols", "Natural")]),
+                ("Basis", &[("index", "Expr"), ("dimension", "Natural")]),
+                (
+                    "MatrixLiteral",
+                    &[
+                        ("rows", "Natural"),
+                        ("cols", "Natural"),
+                        ("cells", "ExprList"),
+                    ],
+                ),
+                ("Unary", &[("operator", "Monop"), ("operand", "Expr")]),
+                (
+                    "Binary",
+                    &[("operator", "Binop"), ("left", "Expr"), ("right", "Expr")],
+                ),
+                (
+                    "Finite",
+                    &[("operator", "Finop"), ("arguments", &finite_list)],
+                ),
+                (
+                    "Compare",
+                    &[
+                        ("operator", "Comparison"),
+                        ("left", "Expr"),
+                        ("right", "Expr"),
+                    ],
+                ),
+                ("Implies", &[("left", "Expr"), ("right", "Expr")]),
+                ("Quantified", quantifier_fields),
+                ("SequenceLiteral", &[("elements", "ExprList")]),
+                ("SequenceOp", sequence_fields),
+                ("Comprehension", comprehension_fields),
+                ("EmptySet", &[]),
+            ],
+        );
+        let expression = if scoped {
+            expression.variant(
+                &format!("{ns}.Nonce"),
+                vec![(
+                    &format!("{ns}.Nonce_slot"),
+                    DatatypeAccessor::datatype(format!("{ns}.Natural")),
+                )],
+            )
+        } else {
+            expression
+        };
         let mut definitions = vec![
             builder(
                 ns,
@@ -178,52 +235,7 @@ impl Schema {
             enumeration(ns, "Quantifier", QUANTIFIERS),
             enumeration(ns, "Comparison", COMPARISONS),
             enumeration(ns, "SeqOp", SEQOPS),
-            builder(
-                ns,
-                "Expr",
-                &[
-                    ("Var", &[("id", "Natural")]),
-                    ("NatLiteral", &[("value", "Natural")]),
-                    ("BoolLiteral", &[("value", "Bool")]),
-                    ("TypeValue", &[("value", "Type")]),
-                    ("Implicit", &[("id", "Natural")]),
-                    ("Bound", &[("index", "Natural")]),
-                    ("Identity", &[("dimension", "Natural")]),
-                    ("Zero", &[("rows", "Natural"), ("cols", "Natural")]),
-                    ("Basis", &[("index", "Expr"), ("dimension", "Natural")]),
-                    (
-                        "MatrixLiteral",
-                        &[
-                            ("rows", "Natural"),
-                            ("cols", "Natural"),
-                            ("cells", "ExprList"),
-                        ],
-                    ),
-                    ("Unary", &[("operator", "Monop"), ("operand", "Expr")]),
-                    (
-                        "Binary",
-                        &[("operator", "Binop"), ("left", "Expr"), ("right", "Expr")],
-                    ),
-                    (
-                        "Finite",
-                        &[("operator", "Finop"), ("arguments", &finite_list)],
-                    ),
-                    (
-                        "Compare",
-                        &[
-                            ("operator", "Comparison"),
-                            ("left", "Expr"),
-                            ("right", "Expr"),
-                        ],
-                    ),
-                    ("Implies", &[("left", "Expr"), ("right", "Expr")]),
-                    ("Quantified", quantifier_fields),
-                    ("SequenceLiteral", &[("elements", "ExprList")]),
-                    ("SequenceOp", sequence_fields),
-                    ("Comprehension", comprehension_fields),
-                    ("EmptySet", &[]),
-                ],
-            ),
+            expression,
             builder(
                 ns,
                 "Type",

@@ -7,6 +7,7 @@ const ARITY: usize = 3;
 
 pub(crate) struct Traversal<'a> {
     codec: &'a ExprDatatype,
+    nonce_guards: Vec<Bool>,
     kinds: Vec<&'a DatatypeSort>,
     value: DatatypeSort,
 }
@@ -29,6 +30,16 @@ struct Node {
 #[derive(Clone)]
 pub(crate) struct Group {
     pub(crate) slots: Vec<Datatype>,
+    children: Vec<[Datatype; ARITY]>,
+}
+
+impl Group {
+    pub(crate) fn routed(slots: Vec<Datatype>) -> Self {
+        Self {
+            slots,
+            children: Vec::new(),
+        }
+    }
 }
 
 impl<'a> Traversal<'a> {
@@ -48,9 +59,61 @@ impl<'a> Traversal<'a> {
         }
         Self {
             codec,
+            nonce_guards: Vec::new(),
             kinds,
             value: builder.finish(),
         }
+    }
+
+    pub(crate) fn with_nonces(mut self, guards: Vec<Bool>) -> Self {
+        self.nonce_guards = guards;
+        self
+    }
+
+    /// Exact occurrence summaries indexed by nonce slot. Lexical binders
+    /// affect de Bruijn indices only, so shared values need no depth index.
+    pub(crate) fn occurrences(
+        &self,
+        root: &Datatype,
+        group: &Group,
+        enabled: &Bool,
+        constraints: &mut Vec<Bool>,
+    ) -> Vec<Bool> {
+        let slots = &group.slots;
+        let empty = self.empty();
+        let children = &group.children;
+        debug_assert_eq!(children.len(), slots.len());
+        let root = self.wrap(root);
+        self.nonce_guards
+            .iter()
+            .enumerate()
+            .map(|(index, available)| {
+                let nonce = self.wrap(&self.codec.nonce(index));
+                let bits = slots
+                    .iter()
+                    .map(|_| Bool::fresh_const("nonce_in_expression"))
+                    .collect::<Vec<_>>();
+                let occurs = |value: &Datatype| {
+                    let mut matches = vec![value.eq(&nonce)];
+                    matches.extend(
+                        slots
+                            .iter()
+                            .zip(&bits)
+                            .map(|(slot, bit)| Bool::and(&[value.eq(slot), bit.clone()])),
+                    );
+                    Bool::or(&matches)
+                };
+                for ((value, children), bit) in slots.iter().zip(children).zip(&bits) {
+                    constraints.push(bit.eq(Bool::and(&[
+                        enabled.clone(),
+                        available.clone(),
+                        value.eq(&empty).not(),
+                        Bool::or(&children.iter().map(occurs).collect::<Vec<_>>()),
+                    ])));
+                }
+                Bool::and(&[enabled.clone(), available.clone(), occurs(&root)])
+            })
+            .collect()
     }
 
     pub(crate) fn empty(&self) -> Datatype {
@@ -227,7 +290,7 @@ impl<'a> Traversal<'a> {
             );
         }
         slots.resize(capacity, self.empty());
-        Some(Group { slots })
+        Some(Group::routed(slots))
     }
 
     pub(crate) fn symbolic(
@@ -295,7 +358,10 @@ impl<'a> Traversal<'a> {
         }
 
         self.scope(&root, enabled, &slots, &nodes, constraints);
-        Group { slots }
+        Group {
+            slots,
+            children: nodes.into_iter().map(|node| node.children).collect(),
+        }
     }
 
     fn compound(&self, value: &Datatype) -> Bool {
@@ -457,6 +523,24 @@ impl<'a> Traversal<'a> {
         let mut checks = Vec::new();
         for case in self.cases(value).into_iter().filter(|case| case.kind == 0) {
             let name = self.kinds[0].variants[case.constructor].constructor.name();
+            if name.ends_with(".Nonce") {
+                checks.push(
+                    case.guard.implies(Bool::or(
+                        &self
+                            .nonce_guards
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, guard)| {
+                                Bool::and(&[
+                                    case.fields[0].eq(self.codec.schema.natural(slot as u64)),
+                                    guard.clone(),
+                                ])
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                );
+                continue;
+            }
             let (fields, count): (&[usize], usize) = if name.ends_with(".Var") {
                 (&[0], self.codec.variables.values.len())
             } else if name.ends_with(".Implicit") || name.ends_with(".Identity") {
@@ -720,5 +804,45 @@ mod tests {
         solver.pop(1);
         solver.assert(result.eq(expected));
         assert_eq!(solver.check(), z3::SatResult::Sat);
+    }
+
+    #[test]
+    fn nonce_occurrences_include_dependent_type_fields() {
+        let mut codec = ExprDatatype::scoped("dependent_nonce", 0);
+        codec.register_nonces(2);
+        let matrix = app(
+            &codec.schema.ty,
+            "MatrixType",
+            &[
+                codec.nonce(0),
+                codec.node("NatLiteral", &[codec.natural(1)]),
+            ],
+        );
+        let root = Datatype::new_const("dependent_type", &codec.schema.ty.sort);
+        let solver = Solver::new_for_logic("QF_DT").unwrap();
+        let enabled = Bool::from_bool(true);
+        let traversal = Traversal::new(&codec, "dependent_nonce.traversal")
+            .with_nonces(vec![enabled.clone(), enabled.clone()]);
+        let mut assertions = Vec::new();
+        let group = traversal.symbolic(&root, &enabled, 1, &mut assertions);
+        let occurs = traversal.occurrences(&root, &group, &enabled, &mut assertions);
+        for assertion in assertions {
+            solver.assert(assertion);
+        }
+        solver.assert(root.eq(&matrix));
+        assert_eq!(
+            solver.check_assumptions(&[occurs[0].not()]),
+            z3::SatResult::Unsat
+        );
+        assert_eq!(
+            solver.check_assumptions(&[occurs[1].clone()]),
+            z3::SatResult::Unsat
+        );
+        assert_eq!(
+            solver.check_assumptions(&[occurs[0].clone(), occurs[1].not()]),
+            z3::SatResult::Sat
+        );
+        assert!(codec.occurs(&matrix, 0).unwrap());
+        assert!(!codec.occurs(&matrix, 1).unwrap());
     }
 }

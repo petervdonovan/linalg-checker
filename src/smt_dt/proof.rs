@@ -45,6 +45,28 @@ pub enum ProofRule {
     ImplicationElimination,
     UniversalElimination,
     ExistentialIntroduction,
+    UniversalIntroduction,
+    ExistentialElimination,
+    EqualityReflexivity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PremiseUse {
+    Formula,
+    Judgment,
+    Owner,
+}
+
+impl ProofRule {
+    pub(crate) fn premise_use(self, position: usize) -> PremiseUse {
+        match (self, position) {
+            (Self::UniversalElimination | Self::ExistentialIntroduction, 1) => PremiseUse::Judgment,
+            (Self::UniversalIntroduction, 0) | (Self::ExistentialElimination, 1) => {
+                PremiseUse::Owner
+            }
+            _ => PremiseUse::Formula,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +88,15 @@ pub enum ProofNode {
         source: u64,
     },
     Judgment {
+        term: Datatype,
+        ty: Datatype,
+    },
+    VariableDeclaration {
+        term: Datatype,
+        ty: Datatype,
+    },
+    CaseDeclaration {
+        conclusion: Datatype,
         term: Datatype,
         ty: Datatype,
     },
@@ -115,6 +146,7 @@ pub struct ProofDatatype {
     rule: DatatypeSort,
     expression: z3::Sort,
     assumption: DatatypeSort,
+    edge_tags: Option<[Datatype; 3]>,
 }
 impl ProofDatatype {
     pub fn new(namespace: &str, expressions: &ExprDatatype) -> Self {
@@ -183,37 +215,74 @@ impl ProofDatatype {
                 )],
             );
         let proof = if expressions.is_scoped() {
-            proof.variant(
-                &format!("{namespace}.Judgment"),
-                vec![
-                    (
-                        &format!("{namespace}.Judgment_term"),
-                        DatatypeAccessor::sort(expressions.sort().sort.clone()),
-                    ),
-                    (
-                        &format!("{namespace}.Judgment_type"),
-                        DatatypeAccessor::sort(expressions.schema.ty.sort.clone()),
-                    ),
-                ],
-            )
+            proof
+                .variant(
+                    &format!("{namespace}.Judgment"),
+                    vec![
+                        (
+                            &format!("{namespace}.Judgment_term"),
+                            DatatypeAccessor::sort(expressions.sort().sort.clone()),
+                        ),
+                        (
+                            &format!("{namespace}.Judgment_type"),
+                            DatatypeAccessor::sort(expressions.schema.ty.sort.clone()),
+                        ),
+                    ],
+                )
+                .variant(
+                    &format!("{namespace}.VariableDeclaration"),
+                    vec![
+                        (
+                            &format!("{namespace}.VariableDeclaration_term"),
+                            DatatypeAccessor::sort(expressions.sort().sort.clone()),
+                        ),
+                        (
+                            &format!("{namespace}.VariableDeclaration_type"),
+                            DatatypeAccessor::sort(expressions.schema.ty.sort.clone()),
+                        ),
+                    ],
+                )
+                .variant(
+                    &format!("{namespace}.CaseDeclaration"),
+                    vec![
+                        (
+                            &format!("{namespace}.CaseDeclaration_formula"),
+                            DatatypeAccessor::sort(expressions.sort().sort.clone()),
+                        ),
+                        (
+                            &format!("{namespace}.CaseDeclaration_term"),
+                            DatatypeAccessor::sort(expressions.sort().sort.clone()),
+                        ),
+                        (
+                            &format!("{namespace}.CaseDeclaration_type"),
+                            DatatypeAccessor::sort(expressions.schema.ty.sort.clone()),
+                        ),
+                    ],
+                )
         } else {
             proof
         };
+        let head = format!("{namespace}.Cons_head");
+        let tail = format!("{namespace}.Cons_tail");
+        let role = format!("{namespace}.Cons_output");
+        let mut fields = vec![
+            (head.as_str(), DatatypeAccessor::datatype(proof_name)),
+            (tail.as_str(), DatatypeAccessor::datatype(list_name.clone())),
+        ];
+        let edge_tags = expressions.is_scoped().then(|| {
+            fields.push((
+                role.as_str(),
+                DatatypeAccessor::sort(expressions.schema.natural.sort.clone()),
+            ));
+            [
+                expressions.natural(0),
+                expressions.natural(1),
+                expressions.natural(2),
+            ]
+        });
         let list = DatatypeBuilder::new(list_name)
             .variant(&format!("{namespace}.Nil"), vec![])
-            .variant(
-                &format!("{namespace}.Cons"),
-                vec![
-                    (
-                        &format!("{namespace}.Cons_head"),
-                        DatatypeAccessor::datatype(proof_name),
-                    ),
-                    (
-                        &format!("{namespace}.Cons_tail"),
-                        DatatypeAccessor::datatype(format!("{namespace}.ProofList")),
-                    ),
-                ],
-            );
+            .variant(&format!("{namespace}.Cons"), fields);
         let rule = DatatypeBuilder::new(rule_name)
             .variant(&format!("{namespace}.AndIntroduction"), vec![])
             .variant(&format!("{namespace}.AndElimination"), vec![])
@@ -221,9 +290,12 @@ impl ProofDatatype {
             .variant(&format!("{namespace}.OrElimination"), vec![])
             .variant(&format!("{namespace}.ImplicationIntroduction"), vec![])
             .variant(&format!("{namespace}.ImplicationElimination"), vec![]);
+        let rule = rule.variant(&format!("{namespace}.EqualityReflexivity"), vec![]);
         let rule = if expressions.is_scoped() {
             rule.variant(&format!("{namespace}.UniversalElimination"), vec![])
                 .variant(&format!("{namespace}.ExistentialIntroduction"), vec![])
+                .variant(&format!("{namespace}.UniversalIntroduction"), vec![])
+                .variant(&format!("{namespace}.ExistentialElimination"), vec![])
         } else {
             rule
         };
@@ -234,6 +306,7 @@ impl ProofDatatype {
             rule: sorts.next().unwrap(),
             assumption: sorts.next().unwrap(),
             expression: expressions.sort().sort.clone(),
+            edge_tags,
         }
     }
     pub fn sort(&self) -> &DatatypeSort {
@@ -281,15 +354,99 @@ impl ProofDatatype {
         }
     }
 
+    pub(crate) fn applies_rule(&self, node: &Datatype, rule: ProofRule) -> Result<Bool, Error> {
+        self.check(node)?;
+        let tag = self.proof.variants[3].accessors[1]
+            .apply(&[node])
+            .as_datatype()
+            .unwrap();
+        Ok(Bool::and(&[
+            self.is_inference(node)?,
+            tag.eq(self.rule_value(rule)),
+        ]))
+    }
+
+    pub(crate) fn is_variable_declaration(&self, node: &Datatype) -> Result<Bool, Error> {
+        if self.proof.variants.len() > 5 {
+            self.tester(node, 5)
+        } else {
+            Ok(Bool::from_bool(false))
+        }
+    }
+
+    pub(crate) fn is_case_declaration(&self, node: &Datatype) -> Result<Bool, Error> {
+        if self.proof.variants.len() > 6 {
+            self.tester(node, 6)
+        } else {
+            Ok(Bool::from_bool(false))
+        }
+    }
+
+    pub(crate) fn needs_slot(&self, node: &Datatype) -> Result<Bool, Error> {
+        if self.proof.variants.len() == 4 {
+            return self.is_inference(node);
+        }
+        Ok(Bool::or(&[
+            self.is_inference(node)?,
+            self.is_variable_declaration(node)?,
+            self.is_case_declaration(node)?,
+        ]))
+    }
+
+    pub(crate) fn has_formula(&self, node: &Datatype) -> Result<Bool, Error> {
+        Ok(Bool::or(&[
+            self.tester(node, 1)?,
+            self.tester(node, 2)?,
+            self.is_inference(node)?,
+            self.is_case_declaration(node)?,
+        ]))
+    }
+
+    pub(crate) fn has_judgment(&self, node: &Datatype) -> Result<Bool, Error> {
+        Ok(Bool::or(&[
+            self.is_judgment(node)?,
+            self.is_variable_declaration(node)?,
+            self.is_case_declaration(node)?,
+        ]))
+    }
+
+    pub(crate) fn variable_declaration(&self, term: &Datatype, ty: &Datatype) -> Datatype {
+        app(
+            &self.proof,
+            "VariableDeclaration",
+            &[term.clone(), ty.clone()],
+        )
+    }
+
+    pub(crate) fn case_declaration(
+        &self,
+        formula: &Datatype,
+        term: &Datatype,
+        ty: &Datatype,
+    ) -> Datatype {
+        app(
+            &self.proof,
+            "CaseDeclaration",
+            &[formula.clone(), term.clone(), ty.clone()],
+        )
+    }
+
     pub(crate) fn judgment(&self, term: &Datatype, ty: &Datatype) -> Datatype {
         app(&self.proof, "Judgment", &[term.clone(), ty.clone()])
     }
 
     pub(crate) fn judgment_fields(&self, value: &Datatype) -> (Datatype, Datatype) {
-        let accessors = &self.proof.variants[4].accessors;
+        let select = |variant: usize, field: usize| {
+            self.proof.variants[variant].accessors[field]
+                .apply(&[value])
+                .as_datatype()
+                .unwrap()
+        };
+        let variable = self.is_variable_declaration(value).unwrap();
+        let case = self.is_case_declaration(value).unwrap();
         (
-            accessors[0].apply(&[value]).as_datatype().unwrap(),
-            accessors[1].apply(&[value]).as_datatype().unwrap(),
+            variable.ite(&select(5, 0), &case.ite(&select(6, 1), &select(4, 0))),
+            variable.ite(&select(5, 1), &case.ite(&select(6, 2), &select(4, 1))),
         )
     }
 
@@ -343,22 +500,40 @@ impl ProofDatatype {
         if conclusion.get_sort() != self.expression {
             return Err(Error::WrongSort);
         }
-        let mut list = app(&self.list, "Nil", &[]);
-        for premise in premises.iter().rev() {
-            self.check(premise)?;
-            list = app(&self.list, "Cons", &[premise.clone(), list]);
-        }
         if self.proof.variants.len() == 4
             && matches!(
                 rule,
-                ProofRule::UniversalElimination | ProofRule::ExistentialIntroduction
+                ProofRule::UniversalElimination
+                    | ProofRule::ExistentialIntroduction
+                    | ProofRule::UniversalIntroduction
+                    | ProofRule::ExistentialElimination
             )
         {
             return Err(Error::Unsupported(
                 "quantifier rules require expression bounds",
             ));
         }
-        let rule = match rule {
+        let mut list = app(&self.list, "Nil", &[]);
+        for (index, premise) in premises.iter().enumerate().rev() {
+            self.check(premise)?;
+            let mut fields = vec![premise.clone(), list];
+            if let Some(tags) = &self.edge_tags {
+                fields.push(tags[rule.premise_use(index) as usize].clone());
+            }
+            list = app(&self.list, "Cons", &fields);
+        }
+        let rule = self.rule_value(rule);
+        Ok(app(
+            &self.proof,
+            "Inference",
+            &[conclusion.clone(), rule, list],
+        ))
+    }
+    fn rule_value(&self, rule: ProofRule) -> Datatype {
+        match rule {
+            ProofRule::EqualityReflexivity => app(&self.rule, "EqualityReflexivity", &[]),
+            ProofRule::UniversalIntroduction => app(&self.rule, "UniversalIntroduction", &[]),
+            ProofRule::ExistentialElimination => app(&self.rule, "ExistentialElimination", &[]),
             ProofRule::UniversalElimination => app(&self.rule, "UniversalElimination", &[]),
             ProofRule::ExistentialIntroduction => app(&self.rule, "ExistentialIntroduction", &[]),
             ProofRule::AndIntroduction => app(&self.rule, "AndIntroduction", &[]),
@@ -367,13 +542,9 @@ impl ProofDatatype {
             ProofRule::OrElimination => app(&self.rule, "OrElimination", &[]),
             ProofRule::ImplicationIntroduction => app(&self.rule, "ImplicationIntroduction", &[]),
             ProofRule::ImplicationElimination => app(&self.rule, "ImplicationElimination", &[]),
-        };
-        Ok(app(
-            &self.proof,
-            "Inference",
-            &[conclusion.clone(), rule, list],
-        ))
+        }
     }
+
     /// Symbolic conclusion selector. Callers must constrain the node not to be
     /// Unused; selectors on inapplicable constructors otherwise have no meaning.
     pub fn conclusion(&self, node: &Datatype) -> Result<Datatype, Error> {
@@ -384,10 +555,15 @@ impl ProofDatatype {
                 .as_datatype()
                 .unwrap()
         };
-        Ok(self.tester(node, 1)?.ite(
+        let ordinary = self.tester(node, 1)?.ite(
             &select(1),
             &self.tester(node, 2)?.ite(&select(2), &select(3)),
-        ))
+        );
+        if self.proof.variants.len() == 4 {
+            Ok(ordinary)
+        } else {
+            Ok(self.is_case_declaration(node)?.ite(&select(6), &ordinary))
+        }
     }
     pub fn inspect(
         &self,
@@ -420,8 +596,20 @@ impl ProofDatatype {
                 term: field(value, 0)?,
                 ty: field(value, 1)?,
             }),
+            "VariableDeclaration" => Ok(ProofNode::VariableDeclaration {
+                term: field(value, 0)?,
+                ty: field(value, 1)?,
+            }),
+            "CaseDeclaration" => Ok(ProofNode::CaseDeclaration {
+                conclusion: field(value, 0)?,
+                term: field(value, 1)?,
+                ty: field(value, 2)?,
+            }),
             "Inference" => {
                 let rule = match tag(&field(value, 1)?, &self.rule)?.as_str() {
+                    "EqualityReflexivity" => ProofRule::EqualityReflexivity,
+                    "UniversalIntroduction" => ProofRule::UniversalIntroduction,
+                    "ExistentialElimination" => ProofRule::ExistentialElimination,
                     "UniversalElimination" => ProofRule::UniversalElimination,
                     "ExistentialIntroduction" => ProofRule::ExistentialIntroduction,
                     "AndIntroduction" => ProofRule::AndIntroduction,
@@ -443,18 +631,41 @@ impl ProofDatatype {
     }
     /// Inspect an evaluated premise list without allowing an unbounded tail.
     pub fn read_premises(&self, value: &Datatype, capacity: usize) -> Result<Vec<Datatype>, Error> {
+        Ok(self
+            .read_edges(value, capacity)?
+            .into_iter()
+            .map(|(_, proof)| proof)
+            .collect())
+    }
+
+    pub(crate) fn read_edges(
+        &self,
+        value: &Datatype,
+        capacity: usize,
+    ) -> Result<Vec<(PremiseUse, Datatype)>, Error> {
         let mut tail = value.clone();
         let mut result = Vec::new();
         loop {
             match tag(&tail, &self.list)?.as_str() {
                 "Nil" => return Ok(result),
-                "Cons" if result.len() < capacity => {
-                    result.push(field(&tail, 0)?);
-                    tail = field(&tail, 1)?;
-                }
-                "Cons" => return Err(Error::Malformed("proof premise capacity exceeded")),
+                "Cons" => (),
                 _ => return Err(Error::Malformed("unknown premise-list constructor")),
             }
+            let kind = if let Some(tags) = &self.edge_tags {
+                let output = field(&tail, 2)?;
+                [PremiseUse::Formula, PremiseUse::Judgment, PremiseUse::Owner]
+                    .into_iter()
+                    .zip(tags)
+                    .find_map(|(role, tag)| (&output == tag).then_some(role))
+                    .ok_or(Error::Malformed("unknown premise output"))?
+            } else {
+                PremiseUse::Formula
+            };
+            if result.len() == capacity {
+                return Err(Error::Malformed("proof premise capacity exceeded"));
+            }
+            result.push((kind, field(&tail, 0)?));
+            tail = field(&tail, 1)?;
         }
     }
     /// One local rule application; does not check how the premises were proved.
@@ -621,6 +832,15 @@ impl ProofDatatype {
             )?),
         ]))
     }
+    fn empty_premises(&self, node: &Datatype) -> Bool {
+        let premises = self.proof.variants[3].accessors[2].apply(&[node]);
+        self.list.variants[0]
+            .tester
+            .apply(&[&premises])
+            .as_bool()
+            .unwrap()
+    }
+
     /// Unroll semantic proof-premise positions once, guarding every list selector.
     /// `last` also checks termination, so a tail cannot hide additional children.
     fn premise_positions(
@@ -636,22 +856,10 @@ impl ProofDatatype {
         let mut present = self.is_inference(node)?;
         let mut positions = Vec::new();
         for _ in 0..capacity {
-            present = Bool::and(&[
-                present,
-                self.list.variants[1]
-                    .tester
-                    .apply(&[&tail])
-                    .as_bool()
-                    .unwrap(),
-            ]);
-            let child = self.list.variants[1].accessors[0]
-                .apply(&[&tail])
-                .as_datatype()
-                .unwrap();
-            tail = self.list.variants[1].accessors[1]
-                .apply(&[&tail])
-                .as_datatype()
-                .unwrap();
+            let cons = &self.list.variants[1];
+            present = Bool::and(&[present, cons.tester.apply(&[&tail]).as_bool().unwrap()]);
+            let child = cons.accessors[0].apply(&[&tail]).as_datatype().unwrap();
+            tail = cons.accessors[1].apply(&[&tail]).as_datatype().unwrap();
             let last = Bool::and(&[
                 present.clone(),
                 self.list.variants[0]
@@ -719,7 +927,7 @@ impl ProofDatatype {
         constraints.push(self.is_inference(root)?.eq(&active[0]));
         constraints.push(active[0].implies(root.eq(&slots[0])));
         for (i, slot) in slots.iter().enumerate() {
-            constraints.push(active[i].implies(self.is_inference(slot)?));
+            constraints.push(active[i].implies(self.needs_slot(slot)?));
             if i > 0 {
                 constraints.push(active[i].implies(&active[i - 1]));
             }
@@ -737,10 +945,16 @@ impl ProofDatatype {
             .collect::<Vec<_>>();
         for (i, slot) in slots.iter().enumerate() {
             let positions = self.premise_positions(slot, max_premises)?;
-            constraints.push(active[i].implies(Bool::or(
+            let reflexivity = self.applies_rule(slot, ProofRule::EqualityReflexivity)?;
+            constraints.push(reflexivity.implies(self.empty_premises(slot)));
+            let has_children = Bool::and(&[self.is_inference(slot)?, reflexivity.not()]);
+            constraints.push(has_children.implies(Bool::or(
                 &positions.iter().map(|p| p.last.clone()).collect::<Vec<_>>(),
             )));
-            for (ell, position) in positions.into_iter().enumerate() {
+            if i > 0 {
+                constraints.push(active[i].implies(&before[i]));
+            }
+            for position in positions {
                 let discovered = (0..slots.len())
                     .map(|_| Bool::fresh_const("proof_discovered"))
                     .collect::<Vec<_>>();
@@ -758,10 +972,7 @@ impl ProofDatatype {
                         constraints.push(edges[j].implies(&discovered[j - 1]));
                     }
                 }
-                if ell == 0 && i > 0 {
-                    constraints.push(active[i].implies(&discovered[i]));
-                }
-                let internal = self.is_inference(&position.child)?;
+                let internal = self.needs_slot(&position.child)?;
                 constraints.push(
                     position
                         .present
@@ -802,7 +1013,15 @@ impl ProofDatatype {
         }
         let mut constraints = Vec::new();
         for (index, slot) in slots.iter().enumerate() {
-            let mut rules = Vec::new();
+            let conclusion = self.conclusion(slot)?;
+            let (equality, left, right) = expressions.equality_operands(&conclusion)?;
+            let reflexivity = self.applies_rule(slot, ProofRule::EqualityReflexivity)?;
+            constraints.push(reflexivity.implies(Bool::and(&[
+                self.empty_premises(slot),
+                equality,
+                left.eq(right),
+            ])));
+            let mut rules = vec![reflexivity];
             for (shape, premises) in self.premise_cases(slot, max_premises)? {
                 let mut applications = vec![self.and_introduction(expressions, &premises, slot)?];
                 if premises.len() == 2 {
@@ -833,7 +1052,7 @@ impl ProofDatatype {
                 let mut propositional = vec![shape, Bool::or(&applications)];
                 if expressions.is_scoped() {
                     for premise in &premises {
-                        propositional.push(self.is_judgment(premise)?.not());
+                        propositional.push(self.has_formula(premise)?);
                     }
                 }
                 rules.push(Bool::and(&propositional));

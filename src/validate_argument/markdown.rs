@@ -465,6 +465,7 @@ fn validation_details(
             Proof::Reuse { .. } => "✅ follows from established fact",
             Proof::ExistentialIntroduction { .. } => "✅ witness found",
             Proof::ExistentialElimination { .. } => "✅ witness introduced",
+            Proof::ExistentialCaseElimination { .. } => "✅ verified by existential elimination",
             Proof::ConjunctionIntroduction { .. } => "✅ verified by conjunction introduction",
             Proof::ConjunctionElimination { .. } => "✅ verified by conjunction elimination",
             Proof::DisjunctionIntroduction { .. } => "✅ verified by disjunction introduction",

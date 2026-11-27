@@ -73,6 +73,13 @@ fn replay(
     conclusion: &Expr<()>,
 ) -> BTreeSet<AssumptionId> {
     match proof {
+        NaturalDeductionProof::EqualityReflexivity => {
+            let RawExpr::CmpChain(chain) = &conclusion.raw else {
+                panic!("expected equality")
+            };
+            assert_eq!(chain.assertions, vec![(Cmp::Eq, chain.start.clone())]);
+            BTreeSet::new()
+        }
         NaturalDeductionProof::Assumption { assumption } => BTreeSet::from([*assumption]),
         NaturalDeductionProof::Reuse { premise, .. } => {
             let (p, set) = replay_input(c, premise);
@@ -1237,7 +1244,7 @@ fn backend_proof_snapshots() {
             None,
         ),
         (
-            "Shared case proof",
+            "Repeated disjuncts",
             vec![or(vec![atom("p"), atom("p")])],
             atom("p"),
             1,
@@ -1245,7 +1252,7 @@ fn backend_proof_snapshots() {
             None,
         ),
         (
-            "Vacuous case discharge",
+            "Case conclusion already in context",
             vec![or(vec![atom("p"), atom("q")]), atom("r")],
             atom("r"),
             1,
@@ -1312,15 +1319,6 @@ fn backend_proof_snapshots() {
     ];
     let parse = |tex| crate::from_tex::expr(&ratex_parser::parse(tex).unwrap()).unwrap();
     let p = atom("p");
-    let snapshot_quantifier_limits = |formula| SearchLimits {
-        max_finop_arity: 0,
-        expressions: Some(ExpressionLimits {
-            formula,
-            term: 0,
-            ty: 0,
-        }),
-        ..quantified_limits(2, formula)
-    };
     let quantifier_cases = [
         (
             "Universal elimination at a natural number",
@@ -1328,22 +1326,68 @@ fn backend_proof_snapshots() {
                 r"\forall x^{\prime} \in \mathbb{N}, x^{\prime} \leq x^{\prime}",
             )],
             implication(p.clone(), parse(r"2 \leq 2")),
-            snapshot_quantifier_limits(2),
-            Some(ProofRule::UniversalElimination),
+            quantified_limits(2, 2),
+            true,
         ),
         (
             "Existential introduction with a natural witness",
-            vec![implication(p.clone(), parse("2 = 2")), p.clone()],
-            parse(r"\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2"),
-            snapshot_quantifier_limits(2),
-            Some(ProofRule::ExistentialIntroduction),
+            vec![implication(p.clone(), parse(r"2 \leq 3")), p.clone()],
+            parse(r"\exists x^{\prime} \in \mathbb{N}, x^{\prime} \leq 3"),
+            quantified_limits(2, 2),
+            true,
+        ),
+        (
+            "Universal introduction after discharging a local assumption",
+            vec![],
+            Expr::new(RawExpr::Finop(
+                Finop::Forall,
+                vec![
+                    parse(r"x^{\prime} \in \mathbb{N}"),
+                    implication(parse(r"x^{\prime} = 2"), parse(r"x^{\prime} = 2")),
+                ],
+            )),
+            quantified_limits(3, 3),
+            true,
+        ),
+        (
+            "Universal reflexivity",
+            vec![],
+            parse(r"\forall x^{\prime} \in \mathbb{N}, x^{\prime} = x^{\prime}"),
+            quantified_limits(3, 2),
+            true,
+        ),
+        (
+            "Existential elimination with a local case proof",
+            vec![
+                parse(r"\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2"),
+                Expr::new(RawExpr::Finop(
+                    Finop::Forall,
+                    vec![
+                        parse(r"x^{\prime} \in \mathbb{N}"),
+                        implication(parse(r"x^{\prime} = 2"), p.clone()),
+                    ],
+                )),
+            ],
+            p.clone(),
+            SearchLimits {
+                max_premises: 3,
+                ..quantified_limits(4, 3)
+            },
+            true,
         ),
         (
             "Existential introduction blocked by the exact type requirement",
             vec![parse("2 = 2")],
             parse(r"\exists x^{\prime} \in \mathbb{R}, x^{\prime} = 2"),
             quantified_limits(1, 2),
-            None,
+            false,
+        ),
+        (
+            "Equality reflexivity with no premises",
+            vec![],
+            parse("2 = 2"),
+            limits(1, 0),
+            false,
         ),
     ];
 
@@ -1371,11 +1415,11 @@ fn backend_proof_snapshots() {
                 max_root_dependencies: bound,
                 ..limits(n, capacity)
             };
-            (name, facts, goal, search_limits, None)
+            (name, facts, goal, search_limits, false)
         });
     let mut sections = Vec::new();
     let mut records = Vec::new();
-    for (name, facts, goal, search_limits, expected_quantifier) in
+    for (name, facts, goal, search_limits, compare_direct) in
         propositional_cases.chain(quantifier_cases)
     {
         let c = context(&facts);
@@ -1388,83 +1432,25 @@ fn backend_proof_snapshots() {
             expressions,
             ..
         } = search_limits;
-        // Force representative vacuous and shared branches rather than letting
-        // the solver choose contextual reuse or separate equal-formula leaves.
-        let result = if matches!(name, "Vacuous case discharge" | "Shared case proof") {
-            let _total = timing.scope("total_ms");
-            let query = {
-                let _build = timing.scope("query_ms");
-                let query = Query::new(&c, &goal, &SurfaceInterpreter, search_limits).unwrap();
-                let r = if name == "Shared case proof" {
-                    temporary_leaf(&query, 0)
-                } else {
-                    query.leaves[1].value.clone()
-                };
-                let forced = query
-                    .proofs
-                    .inference(
-                        &query.target,
-                        ProofRule::OrElimination,
-                        &[query.leaves[0].value.clone(), r.clone(), r],
-                    )
-                    .unwrap();
-                query.solver.assert(query.root.eq(forced));
-                query
-            };
-            assert_eq!(timing.check(&query.solver, "z3_dt_ms"), SatResult::Sat);
-            let _decode = timing.scope("decode_ms");
-            let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-            Ok((query.checked, d))
-        } else {
-            find_proof(&c, &goal, &SurfaceInterpreter, search_limits, &timing)
-        };
+        let result = find_proof(&c, &goal, &SurfaceInterpreter, search_limits, &timing);
+        if compare_direct {
+            assert!(
+                matches!(
+                    follows_from_natural_deduction(
+                        &c,
+                        &goal,
+                        &SurfaceInterpreter,
+                        &mut PermitInstantiation
+                    ),
+                    NaturalDeductionResult::NoMatch { .. }
+                ),
+                "{name}"
+            );
+        }
         records.push(timing);
         let outcome = match result {
             Ok((_, d)) => {
-                if expressions.is_some() {
-                    match (expected_quantifier, &d.proof) {
-                        (
-                            Some(ProofRule::UniversalElimination),
-                            NaturalDeductionProof::ImplicationIntroduction { premise, .. },
-                        ) => assert!(
-                            matches!(
-                                premise,
-                                ProofInput::Local { proof, .. }
-                                    if matches!(proof.as_ref(), NaturalDeductionProof::UniversalElimination { .. })
-                            ),
-                            "{name}"
-                        ),
-                        (
-                            Some(ProofRule::ExistentialIntroduction),
-                            NaturalDeductionProof::ExistentialIntroduction { premises, .. },
-                        ) => assert!(
-                            matches!(
-                                &premises[0],
-                                ProofInput::Local { proof, .. }
-                                    if matches!(proof.as_ref(), NaturalDeductionProof::ImplicationElimination { .. })
-                            ),
-                            "{name}"
-                        ),
-                        (_, proof) => panic!("{name}: unexpected proof {proof:?}"),
-                    }
-                    assert!(
-                        matches!(
-                            follows_from_natural_deduction(
-                                &c,
-                                &goal,
-                                &SurfaceInterpreter,
-                                &mut PermitInstantiation
-                            ),
-                            NaturalDeductionResult::NoMatch { .. }
-                        ),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        d.assumptions,
-                        c.assumptions.keys().copied().collect(),
-                        "{name}"
-                    );
-                } else {
+                if expressions.is_none() {
                     assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
                 }
                 let open = if d.assumptions.is_empty() {
@@ -1476,7 +1462,7 @@ fn backend_proof_snapshots() {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                let direct_search = if expected_quantifier.is_some() {
+                let direct_search = if compare_direct {
                     "The non-SMT backend found no direct proof from this context.\n\n"
                 } else {
                     ""
@@ -1487,8 +1473,7 @@ fn backend_proof_snapshots() {
                     d.proof.details(&goal)
                 )
             }
-            Err(e @ SearchError::NoProofWithinBounds(_)) => {
-                assert!(expected_quantifier.is_none(), "{name}: {e}");
+            Err(e @ (SearchError::NoProofWithinBounds(_) | SearchError::Timeout { .. })) => {
                 e.to_string()
             }
             Err(e) => panic!("{name}: {e}"),
@@ -1502,7 +1487,10 @@ fn backend_proof_snapshots() {
                 bounds.formula, bounds.term, bounds.ty,
             )
         });
-        sections.push(format!("# {name}\n\nContext:\n\n{}\n\nGoal: ${}$\n\nLimits: {n} rule slots, {capacity} premises per inference, finop arity {max_finop_arity}, {bound} root dependencies{expression_limits}.\n\n{outcome}",if facts.is_empty(){"(empty)".to_owned()}else{facts.iter().map(|e|format!("- ${}$",e.as_latex())).collect::<Vec<_>>().join("\n")},goal.as_latex()));
+        let timeout = search_limits
+            .timeout_ms
+            .map_or_else(String::new, |ms| format!(", {ms} ms solver timeout"));
+        sections.push(format!("# {name}\n\nContext:\n\n{}\n\nGoal: ${}$\n\nLimits: {n} rule slots, {capacity} premises per inference, finop arity {max_finop_arity}, {bound} root dependencies{expression_limits}{timeout}.\n\n{outcome}",if facts.is_empty(){"(empty)".to_owned()}else{facts.iter().map(|e|format!("- ${}$",e.as_latex())).collect::<Vec<_>>().join("\n")},goal.as_latex()));
     }
     let csv = crate::timing::to_csv(records).expect("failed to serialize SMT backend timings");
     std::fs::write(
@@ -3296,4 +3284,539 @@ fn smt_vacuous_existential_requires_a_judgment_even_with_a_leaf_body() {
         ),
         Err(SearchError::NoProofWithinBounds(_))
     ));
+}
+
+#[test]
+fn smt_eigenvariable_rules_use_local_judgments_without_ambient_witnesses() {
+    let p = atom("p");
+    let inner = typed_quantifier(Finop::Exists, "z", TypeExpr::Nat, p.clone());
+    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Nat, inner);
+    let c = context(&[p.clone()]);
+    let options = SearchLimits {
+        max_finop_arity: 0,
+        timeout_ms: Some(20_000),
+        ..quantified_limits(3, 2)
+    };
+    let (_, proof) =
+        find_proof(&c, &goal, &SurfaceInterpreter, options, &Timings::default()).unwrap();
+    let NaturalDeductionProof::UniversalIntroduction {
+        premise,
+        discharged,
+        ..
+    } = proof.proof
+    else {
+        panic!("expected universal introduction");
+    };
+    assert_eq!(discharged.len(), 1);
+    assert!(
+        matches!(premise, ProofInput::Local { proof, .. } if matches!(*proof, NaturalDeductionProof::ExistentialIntroduction { .. }))
+    );
+    assert_eq!(proof.assumptions.len(), 1);
+
+    let inner = typed_quantifier(Finop::Forall, "z", TypeExpr::Nat, p.clone());
+    let source = typed_quantifier(Finop::Exists, "x", TypeExpr::Nat, inner);
+    let c = context(&[source]);
+    let options = SearchLimits {
+        max_premises: 3,
+        ..options
+    };
+    let (_, proof) = find_proof(&c, &p, &SurfaceInterpreter, options, &Timings::default()).unwrap();
+    let NaturalDeductionProof::ExistentialCaseElimination {
+        case, discharged, ..
+    } = proof.proof
+    else {
+        panic!("expected existential case elimination");
+    };
+    assert_eq!(discharged.len(), 2);
+    assert!(
+        matches!(case, ProofInput::Local { proof, .. } if matches!(*proof, NaturalDeductionProof::UniversalElimination { .. }))
+    );
+    assert_eq!(proof.assumptions.len(), 1);
+}
+
+#[test]
+fn smt_eigenvariable_rules_find_vacuous_cases_and_count_declarations() {
+    let p = atom("p");
+    let ordinary = context(&[p.clone()]);
+    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Nat, p.clone());
+    let limits = SearchLimits {
+        max_finop_arity: 0,
+        ..quantified_limits(2, 1)
+    };
+    let (_, result) = find_proof(
+        &ordinary,
+        &goal,
+        &SurfaceInterpreter,
+        limits,
+        &Timings::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(result.proof, NaturalDeductionProof::UniversalIntroduction { discharged, .. } if discharged.is_empty())
+    );
+    assert!(matches!(
+        find_proof(
+            &ordinary,
+            &goal,
+            &SurfaceInterpreter,
+            SearchLimits {
+                max_rule_slots: 1,
+                ..limits
+            },
+            &Timings::default()
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+
+    let source = typed_quantifier(Finop::Exists, "x", TypeExpr::Nat, p.clone());
+    let ordinary = context(&[source]);
+    let limits = SearchLimits {
+        max_premises: 3,
+        ..limits
+    };
+    let (_, result) = find_proof(
+        &ordinary,
+        &p,
+        &SurfaceInterpreter,
+        limits,
+        &Timings::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(result.proof, NaturalDeductionProof::ExistentialCaseElimination { discharged, .. } if discharged.len() == 1)
+    );
+    assert_eq!(result.assumptions.len(), 1);
+    assert!(matches!(
+        find_proof(
+            &ordinary,
+            &p,
+            &SurfaceInterpreter,
+            SearchLimits {
+                max_rule_slots: 1,
+                ..limits
+            },
+            &Timings::default()
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+}
+
+#[test]
+fn eigenvariable_replay_rejects_roots_duplicate_owners_and_wrong_outputs() {
+    let p = atom("p");
+    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Nat, p.clone());
+    let c = context(&[p]);
+    let query = Query::new(&c, &goal, &SurfaceInterpreter, quantified_limits(3, 1)).unwrap();
+    let (_, ty, _) = query
+        .expressions
+        .binder(&query.target, Finop::Forall)
+        .unwrap();
+    let decl = query
+        .proofs
+        .variable_declaration(&query.expressions.nonce(1), &ty.simplify());
+    let owner = query
+        .proofs
+        .inference(
+            &query.target,
+            ProofRule::UniversalIntroduction,
+            &[decl.clone(), query.leaves[0].value.clone()],
+        )
+        .unwrap();
+    assert!(
+        quantifier::decode_owners(&query, &[owner.clone(), decl.clone(), owner.clone()]).is_err()
+    );
+    assert!(quantifier::decode_owners(&query, &[decl.clone(), owner.clone()]).is_err());
+
+    let model_solver = Solver::new();
+    assert_eq!(model_solver.check(), SatResult::Sat);
+    let model = model_solver.get_model().unwrap();
+    let mut decoder = Decoder {
+        query: &query,
+        model: &model,
+        temporary_ids: BTreeMap::new(),
+        slot_values: vec![owner, decl.clone(), query.proofs.unused()],
+        judgment_variables: BTreeSet::new(),
+        owners: BTreeMap::from([(1, 0)]),
+    };
+    assert!(matches!(
+        decoder.decode_value(&decl, 1),
+        Err(SearchError::InvalidModel(_))
+    ));
+    let (_, deps) = decoder.decode_used(&decl, 1, PremiseUse::Judgment).unwrap();
+    assert_eq!(
+        deps,
+        BTreeSet::from([query.declaration_identity(1, PremiseUse::Judgment)])
+    );
+}
+
+#[test]
+fn existential_elimination_constraints_accept_an_unused_case_declaration() {
+    let c = context(&[
+        typed_quantifier(Finop::Exists, "x", TypeExpr::Nat, atom("p")),
+        atom("q"),
+    ]);
+    let goal = atom("q");
+    let limits = SearchLimits {
+        max_finop_arity: 0,
+        max_premises: 3,
+        ..quantified_limits(2, 1)
+    };
+    let query = Query::new(&c, &goal, &SurfaceInterpreter, limits).unwrap();
+    let major = &query.leaves[0].value;
+    let major_formula = query.proofs.conclusion(major).unwrap().simplify();
+    let (_, domain, body) = query
+        .expressions
+        .binder(&major_formula, Finop::Exists)
+        .unwrap();
+    let declaration = query.proofs.case_declaration(
+        &body.simplify(),
+        &query.expressions.nonce(0),
+        &domain.simplify(),
+    );
+    assert_eq!(
+        query
+            .solver
+            .check_assumptions(&[query.root.eq(&declaration)]),
+        SatResult::Unsat
+    );
+    let elimination = query
+        .proofs
+        .inference(
+            &query.target,
+            ProofRule::ExistentialElimination,
+            &[major.clone(), declaration, query.leaves[1].value.clone()],
+        )
+        .unwrap();
+    query.solver.assert(query.root.eq(elimination));
+    assert_eq!(query.solver.check(), SatResult::Sat);
+    let result = query.decode(&query.solver.get_model().unwrap()).unwrap();
+    assert!(
+        matches!(result.proof, NaturalDeductionProof::ExistentialCaseElimination { discharged, .. } if discharged.is_empty())
+    );
+    assert_eq!(result.assumptions, c.assumptions.keys().copied().collect());
+}
+
+#[test]
+fn smt_existential_major_must_be_fresh_even_with_no_case_dependencies() {
+    let p = atom("p");
+    let sample = typed_quantifier(
+        Finop::Exists,
+        "x",
+        TypeExpr::Bool,
+        implication(p.clone(), p.clone()),
+    );
+    let c = context(&[p.clone(), sample]);
+    let limits = SearchLimits {
+        max_premises: 3,
+        max_finop_arity: 0,
+        ..quantified_limits(4, 2)
+    };
+    let query = Query::new(&c, &p, &SurfaceInterpreter, limits).unwrap();
+    let existence = query
+        .proofs
+        .conclusion(&query.leaves[1].value)
+        .unwrap()
+        .simplify();
+    let operator = existence.nth_child(0).unwrap().as_datatype().unwrap();
+    let (_, ty, _) = query.expressions.binder(&existence, Finop::Exists).unwrap();
+    let ty = ty.simplify();
+    let quantified = query
+        .expressions
+        .sort()
+        .variants
+        .iter()
+        .find(|variant| variant.constructor.name().ends_with(".Quantified"))
+        .unwrap();
+    let witness = query.expressions.nonce(0);
+    let premise = query.leaves[0].value.clone();
+    let judgment = query
+        .judgments
+        .iter()
+        .find(|judgment| {
+            let (term, domain) = query.proofs.judgment_fields(&judgment.value);
+            term.simplify() == query.target && domain.simplify() == ty
+        })
+        .unwrap();
+    let temporary = temporary_leaf(&query, 0);
+
+    for (variable, expected) in [
+        (query.target.clone(), SatResult::Sat),
+        (witness.clone(), SatResult::Unsat),
+    ] {
+        let body = query.expressions.implication(&variable, &variable).unwrap();
+        let tautology = query
+            .proofs
+            .inference(
+                &body,
+                ProofRule::ImplicationIntroduction,
+                &[temporary.clone()],
+            )
+            .unwrap();
+        let major_formula = quantified
+            .constructor
+            .apply(&[&operator, &ty, &body])
+            .as_datatype()
+            .unwrap();
+        let major = query
+            .proofs
+            .inference(
+                &major_formula,
+                ProofRule::ExistentialIntroduction,
+                &[tautology.clone(), judgment.value.clone()],
+            )
+            .unwrap();
+        let declaration = query.proofs.case_declaration(&body, &witness, &ty);
+        let root = query
+            .proofs
+            .inference(
+                &query.target,
+                ProofRule::ExistentialElimination,
+                &[major.clone(), declaration.clone(), premise.clone()],
+            )
+            .unwrap();
+        let mut checks = vec![
+            query.root.eq(&root),
+            query.proofs.conclusion(&temporary).unwrap().eq(variable),
+        ];
+        checks.extend(
+            query
+                .slots
+                .iter()
+                .zip([root, major, declaration, tautology])
+                .map(|(slot, value)| slot.eq(value)),
+        );
+        checks.extend(query.dependencies[1].iter().map(Bool::not));
+        assert_eq!(query.solver.check_assumptions(&checks), expected);
+    }
+}
+
+#[test]
+fn universal_replay_rejects_generalization_over_an_open_assumption() {
+    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
+    let c = context(&[]);
+    let query = Query::new(&c, &goal, &SurfaceInterpreter, quantified_limits(2, 1)).unwrap();
+    let (_, domain, _) = query
+        .expressions
+        .binder(&query.target, Finop::Forall)
+        .unwrap();
+    let nonce = query.expressions.nonce(1);
+    let declaration = query
+        .proofs
+        .variable_declaration(&nonce, &domain.simplify());
+    let temporary = temporary_leaf(&query, 0);
+    // Replay this otherwise well-shaped local inference independently of the
+    // root dependency constraints, which also reject an escaping assumption.
+    let solver = Solver::new();
+    solver.assert(query.proofs.conclusion(&temporary).unwrap().eq(nonce));
+    assert_eq!(solver.check(), SatResult::Sat);
+    let model = solver.get_model().unwrap();
+    let body = model.eval(&temporary, true).unwrap();
+    let inference = query
+        .proofs
+        .inference(
+            &query.target,
+            ProofRule::UniversalIntroduction,
+            &[declaration.clone(), body],
+        )
+        .unwrap();
+    let mut decoder = Decoder {
+        query: &query,
+        model: &model,
+        temporary_ids: BTreeMap::new(),
+        slot_values: vec![inference.clone(), declaration],
+        judgment_variables: BTreeSet::new(),
+        owners: BTreeMap::from([(1, 0)]),
+    };
+    assert!(matches!(
+        decoder.decode_value(&inference, 2),
+        Err(SearchError::InvalidModel(reason)) if reason == "eigenvariable occurs in an undischarged assumption"
+    ));
+}
+
+#[test]
+fn universal_introduction_constraints_accept_an_already_discharged_assumption() {
+    let body = implication(atom("x"), atom("x"));
+    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, body);
+    let c = context(&[]);
+    let limits = SearchLimits {
+        max_finop_arity: 0,
+        ..quantified_limits(3, 2)
+    };
+    let query = Query::new(&c, &goal, &SurfaceInterpreter, limits).unwrap();
+    let (_, domain, _) = query
+        .expressions
+        .binder(&query.target, Finop::Forall)
+        .unwrap();
+    let nonce = query.expressions.nonce(1);
+    let declaration = query
+        .proofs
+        .variable_declaration(&nonce, &domain.simplify());
+    let formula = query.expressions.implication(&nonce, &nonce).unwrap();
+    let assumption = temporary_leaf(&query, 0);
+    query
+        .solver
+        .assert(query.proofs.conclusion(&assumption).unwrap().eq(nonce));
+    let branch = query
+        .proofs
+        .inference(&formula, ProofRule::ImplicationIntroduction, &[assumption])
+        .unwrap();
+    let root = query
+        .proofs
+        .inference(
+            &query.target,
+            ProofRule::UniversalIntroduction,
+            &[declaration.clone(), branch.clone()],
+        )
+        .unwrap();
+    query.solver.assert(query.root.eq(&root));
+    for (slot, value) in query.slots.iter().zip([root, declaration, branch]) {
+        query.solver.assert(slot.eq(value));
+    }
+    assert_eq!(query.solver.check(), SatResult::Sat);
+    let proof = query.decode(&query.solver.get_model().unwrap()).unwrap();
+    let NaturalDeductionProof::UniversalIntroduction {
+        premise,
+        discharged,
+        ..
+    } = proof.proof
+    else {
+        panic!("expected universal introduction");
+    };
+    assert!(discharged.is_empty());
+    let ProofInput::Local { proof: body, .. } = premise else {
+        panic!("expected a local body proof");
+    };
+    assert!(
+        matches!(*body, NaturalDeductionProof::ImplicationIntroduction { discharged, .. } if discharged.len() == 1)
+    );
+    assert!(proof.assumptions.is_empty());
+}
+
+#[test]
+fn smt_owner_declaration_must_fit_the_type_group() {
+    let p = atom("p");
+    let dimension = Expr::new(RawExpr::NatLiteral(2));
+    let goal = typed_quantifier(
+        Finop::Forall,
+        "x",
+        TypeExpr::Matrix(dimension.clone(), dimension),
+        p.clone(),
+    );
+    let c = context(&[p]);
+    let limits = SearchLimits {
+        max_finop_arity: 0,
+        ..quantified_limits(2, 2)
+    };
+    find_proof(&c, &goal, &SurfaceInterpreter, limits, &Timings::default()).unwrap();
+    let smaller = SearchLimits {
+        expressions: Some(ExpressionLimits {
+            ty: 0,
+            ..limits.expressions.unwrap()
+        }),
+        ..limits
+    };
+    assert!(matches!(
+        find_proof(&c, &goal, &SurfaceInterpreter, smaller, &Timings::default()),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+}
+
+#[test]
+fn smt_reflexivity_requires_literal_equality_without_premises() {
+    let parse = |tex| crate::from_tex::expr(&ratex_parser::parse(tex).unwrap()).unwrap();
+    let c = context(&[atom("p")]);
+    let goal = parse("2 = 2");
+    for expressions in [
+        None,
+        Some(ExpressionLimits {
+            formula: 5,
+            term: 1,
+            ty: 1,
+        }),
+    ] {
+        let bounds = SearchLimits {
+            expressions,
+            max_root_dependencies: Some(0),
+            ..limits(1, 0)
+        };
+        let check = |goal: &Expr<()>, bounds| {
+            find_proof(&c, goal, &SurfaceInterpreter, bounds, &Timings::default())
+        };
+        let (_, derivation) = check(&goal, bounds).unwrap();
+        assert_eq!(derivation.proof, NaturalDeductionProof::EqualityReflexivity);
+        assert!(derivation.assumptions.is_empty());
+        assert!(matches!(
+            check(
+                &goal,
+                SearchLimits {
+                    max_rule_slots: 0,
+                    ..bounds
+                }
+            ),
+            Err(SearchError::NoProofWithinBounds(_))
+        ));
+        for negative in ["2 = 3", r"2 \leq 2", "2 + 0 = 2"] {
+            assert!(
+                matches!(
+                    check(&parse(negative), bounds),
+                    Err(SearchError::NoProofWithinBounds(_))
+                ),
+                "{negative}"
+            );
+        }
+        let query = Query::new(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            SearchLimits {
+                max_premises: 1,
+                ..bounds
+            },
+        )
+        .unwrap();
+        assert_eq!(query.solver.check(), SatResult::Sat);
+        let model = query.solver.get_model().unwrap();
+        let malformed = query
+            .proofs
+            .inference(
+                &query.target,
+                ProofRule::EqualityReflexivity,
+                &[query.leaves[0].value.clone()],
+            )
+            .unwrap();
+        assert!(matches!(
+            Decoder::new(&query, &model)
+                .unwrap()
+                .decode_value(&malformed, 1),
+            Err(SearchError::InvalidModel(_))
+        ));
+        query.solver.assert(query.root.eq(malformed));
+        assert_eq!(query.solver.check(), SatResult::Unsat);
+    }
+}
+
+#[test]
+fn smt_reflexivity_is_slotted_and_can_be_shared() {
+    let c = context(&[]);
+    let equality = crate::from_tex::expr(&ratex_parser::parse("2 = 2").unwrap()).unwrap();
+    let goal = and(vec![equality.clone(), equality.clone()]);
+    let (_, proof) = search(&c, &goal, 2, 2).unwrap();
+    let NaturalDeductionProof::ConjunctionIntroduction { premises } = proof.proof else {
+        panic!("expected conjunction introduction");
+    };
+    assert_eq!(premises.len(), 2);
+    assert_eq!(premises[0], premises[1]);
+    assert!(
+        matches!(&premises[0], ProofInput::Local { proof, .. } if matches!(**proof, NaturalDeductionProof::EqualityReflexivity))
+    );
+    assert!(matches!(
+        search(&c, &goal, 1, 2),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+
+    let query = Query::new(&c, &equality, &SurfaceInterpreter, limits(2, 0)).unwrap();
+    query
+        .solver
+        .assert(query.proofs.is_unused(&query.slots[1]).unwrap().not());
+    assert_eq!(query.solver.check(), SatResult::Unsat);
 }

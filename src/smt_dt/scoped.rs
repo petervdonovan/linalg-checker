@@ -15,6 +15,55 @@ impl ExprDatatype {
         self.scoped
     }
 
+    pub(crate) fn register_nonces(&mut self, count: usize) {
+        let mut used: BTreeSet<_> = self.variables.ids.keys().cloned().collect();
+        let mut index = 1;
+        self.nonce_names = (0..count)
+            .map(|_| {
+                loop {
+                    let mut name = Variable::new("w");
+                    name.non_numeric_subscript = index.to_string();
+                    index += 1;
+                    if used.insert(name.clone()) {
+                        break name;
+                    }
+                }
+            })
+            .collect();
+    }
+
+    pub(crate) fn nonce(&self, slot: usize) -> Datatype {
+        self.node("Nonce", &[self.schema.natural(slot as u64)])
+    }
+
+    pub(crate) fn nonce_name(&self, slot: usize) -> Result<&Variable, Error> {
+        self.nonce_names
+            .get(slot)
+            .ok_or(Error::Malformed("unknown proof nonce"))
+    }
+
+    pub(crate) fn occurs(&self, value: &Datatype, slot: usize) -> Result<bool, Error> {
+        fn visit(
+            value: &Datatype,
+            nonce: &Datatype,
+            visited: &mut std::collections::HashSet<Datatype>,
+        ) -> bool {
+            value == nonce
+                || (visited.insert(value.clone())
+                    && value
+                        .children()
+                        .iter()
+                        .filter_map(|child| child.as_datatype())
+                        .any(|child| visit(&child, nonce, visited)))
+        }
+        self.nonce_name(slot)?;
+        Ok(visit(
+            value,
+            &self.nonce(slot),
+            &mut std::collections::HashSet::new(),
+        ))
+    }
+
     pub(crate) fn encode_checked(
         &mut self,
         expression: &Expr<TypedMetadata>,
@@ -57,7 +106,13 @@ impl ExprDatatype {
     fn reifier(&self) -> Reify {
         Reify {
             binders: Vec::new(),
-            used: self.variables.ids.keys().cloned().collect(),
+            used: self
+                .variables
+                .ids
+                .keys()
+                .chain(&self.nonce_names)
+                .cloned()
+                .collect(),
             error: None,
         }
     }
