@@ -1,14 +1,17 @@
 //! Experimental Boolean-only bounded proof search over scoped expression trees.
 use super::*;
+mod instantiation;
 mod owners;
 mod tree;
 use ProofRule::{
-    AndElimination, AndIntroduction, ExistentialElimination, ImplicationElimination,
-    ImplicationIntroduction, OrElimination, OrIntroduction, UniversalIntroduction,
+    AndElimination, AndIntroduction, EqualityReflexivity, ExistentialElimination,
+    ExistentialIntroduction, ImplicationElimination, ImplicationIntroduction, OrElimination,
+    OrIntroduction, UniversalElimination, UniversalIntroduction,
 };
+use instantiation::Judgment;
 use smt_dt::sat_schema::{Kind, Syntax};
 use tree::{Connective, Tree, operands};
-const RULES: [ProofRule; 8] = [
+const RULES: [ProofRule; 11] = [
     ImplicationIntroduction,
     ImplicationElimination,
     AndIntroduction,
@@ -17,6 +20,9 @@ const RULES: [ProofRule; 8] = [
     OrElimination,
     UniversalIntroduction,
     ExistentialElimination,
+    UniversalElimination,
+    ExistentialIntroduction,
+    EqualityReflexivity,
 ];
 
 fn choose(solver: &Solver, present: &Bool, alternatives: &[Bool]) {
@@ -68,6 +74,7 @@ struct SatQuery<'a> {
     slots: Vec<Slot>,
     routing: Routing,
     inputs: Vec<Input>,
+    judgments: Vec<Judgment>,
     ambient: Vec<AssumptionId>,
     assumptions: Vec<Option<Tree>>,
     root_dependencies: Vec<Bool>,
@@ -137,8 +144,15 @@ impl<'a> SatQuery<'a> {
             .and_then(|k| k.checked_add(temporaries))
             .and_then(|k| k.checked_add(ambient.len()))
             .ok_or(SearchError::InvalidOptions("assumption capacity overflow"))?;
+        let indices = ambient
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
         codec.register_nonces(n);
-        let syntax = Syntax::new(&codec, cap.max(bounds.ty), n);
+        let syntax = Syntax::new(&codec, cap.max(bounds.ty).max(bounds.term), n);
         let ground = |v: &Datatype| Tree::ground(v, &codec, &syntax, cap);
         let target = ground(&target_value)?;
         let mut assumptions = assumption_values
@@ -161,7 +175,8 @@ impl<'a> SatQuery<'a> {
                 .ok_or(SearchError::InvalidOptions(
                     "temporary assumption capacity overflow",
                 ))?;
-        let routing = Routing::new(n, width, leaf_count, 0);
+        let judgments = Judgment::bounded(seeds, &codec, &syntax, bounds)?;
+        let routing = Routing::new(n, width, leaf_count, judgments.len());
         for _ in 0..temporaries {
             let source = SourceIndex::Leaf(inputs.len());
             let mut uses = vec![routing.picks(None)[&source].clone()];
@@ -240,6 +255,7 @@ impl<'a> SatQuery<'a> {
             slots,
             routing,
             inputs,
+            judgments,
             ambient,
             assumptions,
             root_dependencies,
@@ -252,11 +268,11 @@ impl<'a> SatQuery<'a> {
         match index {
             SourceIndex::Slot(i) => Some(&self.slots[i].output),
             SourceIndex::Leaf(i) => self.inputs[i].formula.as_ref(),
-            SourceIndex::Judgment(_) => unreachable!(),
+            SourceIndex::Judgment(_) => None,
         }
     }
 
-    fn routed_bits(&self, position: Position, present: &Bool) -> Vec<Bool> {
+    fn routed_bits(&self, position: Position, present: &Bool, judgment: &Bool) -> Vec<Bool> {
         let picks = self.routing.picks(position);
         choose(
             &self.solver,
@@ -268,11 +284,19 @@ impl<'a> SatQuery<'a> {
             match index {
                 SourceIndex::Slot(j) => {
                     self.solver.assert(pick.implies(&self.slots[j].active));
-                    for (choices, bit) in terms.iter_mut().zip(&self.slots[j].dependencies) {
-                        choices.push(Bool::and(&[pick.clone(), bit.clone()]));
+                    let slot = &self.slots[j];
+                    let use_judgment = Bool::and(&[pick.clone(), judgment.clone()]);
+                    self.solver.assert(
+                        use_judgment.implies(Bool::or(&[slot.case.clone(), slot.variable.clone()])),
+                    );
+                    terms[self.declaration_start + 2 * j + 1].push(use_judgment);
+                    let formula = Bool::and(&[pick.clone(), judgment.not()]);
+                    for (choices, bit) in terms.iter_mut().zip(&slot.dependencies) {
+                        choices.push(Bool::and(&[formula.clone(), bit.clone()]));
                     }
                 }
                 SourceIndex::Leaf(k) => {
+                    self.solver.assert(pick.implies(judgment.not()));
                     if self.inputs[k].formula.is_none() {
                         self.solver.assert(pick.not());
                     }
@@ -280,7 +304,12 @@ impl<'a> SatQuery<'a> {
                         terms[a].push(pick.clone());
                     }
                 }
-                SourceIndex::Judgment(_) => unreachable!(),
+                SourceIndex::Judgment(k) => {
+                    self.solver.assert(pick.implies(judgment));
+                    for &a in &self.judgments[k].seed.dependencies {
+                        terms[a].push(pick.clone());
+                    }
+                }
             }
         }
         terms.iter().map(|bits| Bool::or(bits)).collect()
@@ -288,7 +317,7 @@ impl<'a> SatQuery<'a> {
 
     fn constrain(&self, target: &Tree) {
         let solver = &self.solver;
-        let root_bits = self.routed_bits(None, &Bool::from_bool(true));
+        let root_bits = self.routed_bits(None, &Bool::from_bool(true), &Bool::from_bool(false));
         for (&index, pick) in self.routing.picks(None) {
             if let Some(formula) = self.source(index) {
                 solver.assert(pick.implies(formula.same(target)));
@@ -332,13 +361,22 @@ impl<'a> SatQuery<'a> {
         let solver = &self.solver;
         let arity = self.limits.max_finop_arity;
         let (major, edges) = Tree::symbolic(solver, &slot.inference, &self.syntax, cap, Kind::Expr);
+        let instantiate = Bool::or(&[
+            self.rule(i, UniversalElimination).clone(),
+            self.rule(i, ExistentialIntroduction).clone(),
+        ]);
         let mut inputs = Vec::new();
         let mut deps = Vec::new();
         for p in 0..premise_width(self.limits) {
             let present = Bool::fresh_const("premise_present");
             solver.assert(present.implies(&slot.inference));
             let input = Tree::record(&self.syntax, cap);
-            deps.push(self.routed_bits(Some((i, p)), &present));
+            let judgment = if p == 1 {
+                instantiate.clone()
+            } else {
+                Bool::from_bool(false)
+            };
+            deps.push(self.routed_bits(Some((i, p)), &present, &judgment));
             for (&index, pick) in self.routing.picks(Some((i, p))) {
                 if let SourceIndex::Slot(j) = index {
                     incoming[j].push(pick.clone());
@@ -348,7 +386,8 @@ impl<'a> SatQuery<'a> {
                         Bool::from_bool(false)
                     };
                     solver.assert(
-                        Bool::and(&[pick.clone(), self.slots[j].variable.clone()]).implies(owner),
+                        Bool::and(&[pick.clone(), self.slots[j].variable.clone()])
+                            .implies(Bool::or(&[owner, judgment.clone()])),
                     );
                 }
                 if let Some(source) = self.source(index) {
@@ -357,44 +396,29 @@ impl<'a> SatQuery<'a> {
             }
             inputs.push((present, input));
         }
-        let witness = (0..self.slots.len())
-            .map(|j| {
-                if j == i {
-                    self.rule(i, ExistentialElimination).clone()
-                } else {
-                    self.owns(i, j, UniversalIntroduction)
-                }
-            })
-            .collect::<Vec<_>>();
-        // Operand 1 is either an ordinary operand or the opened binder body.
-        // Both alternatives use the same BFS correspondence.
-        let args = (0..arity.max(2))
-            .map(|p| {
-                if p == 1 && i + 1 < self.slots.len() && inputs.len() >= 2 {
-                    major.opened_body(&self.syntax, &edges, &witness, solver)
-                } else {
-                    major.operand(p, &edges, solver)
-                }
-            })
-            .collect::<Vec<_>>();
+        let args = self.rule_operands(i, &instantiate, &major, &edges, &inputs);
         for (rule, tag) in &slot.rules {
             let connective = match rule {
                 ImplicationIntroduction | ImplicationElimination => Connective::Imp,
                 AndIntroduction | AndElimination => Connective::And,
                 OrIntroduction | OrElimination => Connective::Or,
-                UniversalIntroduction => Connective::Forall,
-                ExistentialElimination => Connective::Exists,
-                _ => unreachable!(),
+                UniversalIntroduction | UniversalElimination => Connective::Forall,
+                ExistentialElimination | ExistentialIntroduction => Connective::Exists,
+                EqualityReflexivity => Connective::Equality,
             };
             solver.assert(tag.implies(major.has_tag(&self.syntax, connective)));
             if matches!(
                 rule,
-                ImplicationIntroduction | AndIntroduction | OrIntroduction | UniversalIntroduction
+                ImplicationIntroduction
+                    | AndIntroduction
+                    | OrIntroduction
+                    | UniversalIntroduction
+                    | ExistentialIntroduction
+                    | EqualityReflexivity
             ) {
                 solver.assert(tag.implies(major.same(&slot.output)));
             }
-            // All inference rules have at least one premise. For variable-length
-            // rules require the full operand list even at a smaller proof width.
+            // Variable-arity rules still require the full list at a smaller proof width.
             let mut required = match rule {
                 AndIntroduction => args
                     .iter()
@@ -404,7 +428,11 @@ impl<'a> SatQuery<'a> {
                 OrElimination => std::iter::once(Bool::from_bool(true))
                     .chain(args.iter().take(arity).map(Tree::present))
                     .collect(),
-                ImplicationElimination | UniversalIntroduction => vec![Bool::from_bool(true); 2],
+                EqualityReflexivity => vec![],
+                ImplicationElimination
+                | UniversalIntroduction
+                | UniversalElimination
+                | ExistentialIntroduction => vec![Bool::from_bool(true); 2],
                 ExistentialElimination => vec![Bool::from_bool(true); 3],
                 _ => vec![Bool::from_bool(true)],
             };
@@ -418,6 +446,10 @@ impl<'a> SatQuery<'a> {
             for (p, ((present, input), needed)) in inputs.iter().zip(required).enumerate() {
                 solver.assert(tag.implies(present.eq(needed)));
                 let matches = match (rule, p) {
+                    (UniversalElimination, 0) => input.same(&major),
+                    (UniversalElimination, 1) | (ExistentialIntroduction, 0 | 1) => {
+                        Bool::from_bool(true)
+                    }
                     (UniversalIntroduction, 0) => Bool::from_bool(true),
                     (UniversalIntroduction, 1) => input.same(&args[1]),
                     (ExistentialElimination, 0) => input.same(&major),
@@ -440,6 +472,9 @@ impl<'a> SatQuery<'a> {
                     _ => Bool::from_bool(false),
                 };
                 solver.assert(Bool::and(&[tag.clone(), present.clone()]).implies(matches));
+            }
+            if *rule == EqualityReflexivity {
+                solver.assert(tag.implies(args[0].same(&args[1])));
             }
             if *rule == AndElimination {
                 solver.assert(
@@ -482,7 +517,7 @@ impl<'a> SatQuery<'a> {
     }
 }
 
-/// Bounded Boolean proof search with propositional and eigenvariable rules.
+/// Bounded Boolean proof search including typed binder rules and equality reflexivity.
 /// Unsupported inputs, including natural literals above three, are encoding errors.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn find_proof(
@@ -519,6 +554,17 @@ impl SatQuery<'_> {
         ids: &BTreeMap<usize, AssumptionId>,
         model: &z3::Model,
     ) -> Result<(NaturalDeductionProof, BTreeSet<usize>), SearchError> {
+        if rule == EqualityReflexivity {
+            let RawExpr::CmpChain(chain) = &conclusion.raw else {
+                return Err(invalid("expected equality"));
+            };
+            if !premises.is_empty()
+                || !matches!(chain.assertions.as_slice(),[(crate::Cmp::Eq,right)] if right==&chain.start)
+            {
+                return Err(invalid("invalid reflexivity"));
+            }
+            return Ok((NaturalDeductionProof::EqualityReflexivity, BTreeSet::new()));
+        }
         let mut deps = BTreeSet::new();
         let mut discharge = |set: BTreeSet<usize>,
                              operand: &Expr<()>|
@@ -654,6 +700,7 @@ impl SatQuery<'_> {
         let mut ids: BTreeMap<usize, AssumptionId> =
             self.ambient.iter().copied().enumerate().collect();
         let owners = self.decode_owners(model)?;
+        let mut judgment_variables = BTreeSet::new();
         let evidence = |position: Position,
                         derived: &[Option<Evidence>],
                         ids: &mut BTreeMap<usize, AssumptionId>|
@@ -771,6 +818,40 @@ impl SatQuery<'_> {
                 derived[i] = Some((ProofInput::local(conclusion, proof), deps));
                 continue;
             }
+            if matches!(rule, UniversalElimination | ExistentialIntroduction) {
+                if premise_width(self.limits) < 2
+                    || (2..premise_width(self.limits)).any(|p| {
+                        self.routing
+                            .picks(Some((i, p)))
+                            .values()
+                            .any(|b| truth(model, b))
+                    })
+                {
+                    return Err(invalid("incorrect instantiation arity"));
+                }
+                let (formula, mut deps) = evidence(Some((i, 0)), &derived, &mut ids)?;
+                let major = self.selected_formula(model, Some((i, 0)))?;
+                let source = self.routing.selected(model, Some((i, 1)))?;
+                let (term, ty, judgment, required) =
+                    self.read_judgment(model, source, &owners, &mut ids, &mut judgment_variables)?;
+                deps.extend(required);
+                let proof = quantifier::instantiated_proof(
+                    &self.codec,
+                    rule,
+                    &raw,
+                    &conclusion,
+                    &major,
+                    &term,
+                    &ty,
+                    formula,
+                    judgment,
+                )?;
+                if deps != bits(&slot.dependencies) {
+                    return Err(invalid("instantiation dependency mismatch"));
+                }
+                derived[i] = Some((ProofInput::local(conclusion, proof), deps));
+                continue;
+            }
             let mut premises = Vec::new();
             for p in 0..premise_width(self.limits) {
                 let pos = Some((i, p));
@@ -811,7 +892,7 @@ impl SatQuery<'_> {
             input,
             &self.ambient,
             &deps,
-            BTreeSet::new(),
+            judgment_variables,
         ))
     }
 }

@@ -56,15 +56,19 @@ impl Visit<TypedMetadata> for Terms {
     }
 }
 
-pub(super) fn judgments(
+pub(super) struct Seed {
+    pub term: Datatype,
+    pub ty: Datatype,
+    pub variables: BTreeSet<Variable>,
+    pub dependencies: BTreeSet<usize>,
+}
+
+pub(super) fn judgment_seeds(
     context: &ProofContext,
     goal: &CheckedFormula,
     expressions: &mut ExprDatatype,
-    proofs: &ProofDatatype,
-    bounds: ExpressionLimits,
     ambient: &BTreeMap<AssumptionId, usize>,
-    namespace: &str,
-) -> Result<Vec<Judgment>, SearchError> {
+) -> Result<Vec<Seed>, SearchError> {
     let mut terms = Terms::default();
     let occupied = context.types.types.keys().cloned().collect();
     terms.visit_expr(goal.analyzed());
@@ -104,13 +108,37 @@ pub(super) fn judgments(
             }
         }
         let ty = expressions.encode_scoped_type(&ty)?;
-        rows.push((term, ty, variables, dependencies));
+        rows.push(Seed {
+            term,
+            ty,
+            variables,
+            dependencies,
+        });
     }
 
+    Ok(rows)
+}
+
+pub(super) fn judgments(
+    context: &ProofContext,
+    goal: &CheckedFormula,
+    expressions: &mut ExprDatatype,
+    proofs: &ProofDatatype,
+    bounds: ExpressionLimits,
+    ambient: &BTreeMap<AssumptionId, usize>,
+    namespace: &str,
+) -> Result<Vec<Judgment>, SearchError> {
+    let rows = judgment_seeds(context, goal, expressions, ambient)?;
     let traversal = Traversal::new(expressions, &format!("{namespace}.judgments"));
     let mut judgments = Vec::new();
     let mut encoded = std::collections::HashSet::new();
-    for (term, ty, variables, dependencies) in rows {
+    for Seed {
+        term,
+        ty,
+        variables,
+        dependencies,
+    } in rows
+    {
         let value = proofs.judgment(&term, &ty);
         if traversal.concrete(&term, bounds.term).is_none() {
             continue;
@@ -791,29 +819,40 @@ pub(super) fn decode_judgment(
     }
     .filter(|j| j.value == *value)
     .ok_or_else(invalid)?;
-    let term = query.expressions.surface(term).map_err(model_error)?;
-    let ty = query.expressions.surface_type(ty).map_err(model_error)?;
-    let actual = analyze_expression(query.context.types(), &term)
+    let meaning = checked_judgment_formula(query.context, &query.expressions, term, ty)?;
+    decoder
+        .judgment_variables
+        .extend(registered.variables.iter().cloned());
+    Ok((
+        ProofInput::local(meaning, NaturalDeductionProof::External),
+        registered.dependencies.clone(),
+    ))
+}
+
+pub(super) fn checked_judgment_formula(
+    context: &ProofContext,
+    codec: &ExprDatatype,
+    term: &Datatype,
+    ty: &Datatype,
+) -> Result<Expr<()>, SearchError> {
+    let invalid = || SearchError::InvalidModel("invalid type judgment".into());
+    let term = codec.surface(term).map_err(model_error)?;
+    let ty = codec.surface_type(ty).map_err(model_error)?;
+    let actual = analyze_expression(context.types(), &term)
         .and_then(|t| t.meta.get_type())
         .map_err(|_| invalid())?;
     // The registered judgment carries the authoritative normalized roots.
     // Compare types in that syntax so alpha-renaming of internal binders is immaterial.
-    let mut codec = ExprDatatype::scoped("nd_judgment_replay", query.limits.max_finop_arity);
+    let mut codec = ExprDatatype::scoped("nd_judgment_replay", codec.max_finop_arity().unwrap());
     if codec.encode_scoped_type(&actual)? != codec.encode_scoped_type(&ty)? {
         return Err(invalid());
     }
-    decoder
-        .judgment_variables
-        .extend(registered.variables.iter().cloned());
     let meaning = Expr::new(RawExpr::Binop(
         Binop::ElementOf,
         term,
         Expr::new(RawExpr::Type(ty)),
     ));
-    Ok((
-        ProofInput::local(meaning, NaturalDeductionProof::External),
-        registered.dependencies.clone(),
-    ))
+    Ok(meaning)
 }
 
 pub(super) fn replay(
@@ -830,23 +869,47 @@ pub(super) fn replay(
     };
     let (term, ty) = query.proofs.judgment_fields(judgment_child);
     let major = query.proofs.conclusion(formula_child)?.simplify();
+    let judgment = inputs.pop().unwrap();
+    let formula = inputs.pop().unwrap();
+    instantiated_proof(
+        &query.expressions,
+        rule,
+        conclusion,
+        meaning,
+        &major,
+        &term,
+        &ty,
+        formula,
+        judgment,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn instantiated_proof(
+    codec: &ExprDatatype,
+    rule: ProofRule,
+    conclusion: &Datatype,
+    meaning: &Expr<()>,
+    major: &Datatype,
+    term: &Datatype,
+    ty: &Datatype,
+    formula: ProofInput,
+    judgment: ProofInput,
+) -> Result<NaturalDeductionProof, SearchError> {
+    let invalid = || SearchError::InvalidModel("invalid quantified inference".into());
     let (quantified, opened, op) = if rule == ProofRule::UniversalElimination {
-        (&major, conclusion, Finop::Forall)
+        (major, conclusion, Finop::Forall)
     } else {
-        (conclusion, &major, Finop::Exists)
+        (conclusion, major, Finop::Exists)
     };
-    let (guard, domain, body) = query.expressions.binder(quantified, op)?;
+    let (guard, domain, body) = codec.binder(quantified, op)?;
     if guard.simplify().as_bool() != Some(true)
         || domain.simplify() != ty.simplify()
-        || !query
-            .expressions
+        || !codec
             .replay_matches(&body.simplify(), &term.simplify(), opened)
             .map_err(model_error)?
     {
         return Err(invalid());
     }
-    let judgment = inputs.pop().unwrap();
-    let formula = inputs.pop().unwrap();
     let quantified = if op == Finop::Forall {
         formula.conclusion()
     } else {
@@ -864,10 +927,7 @@ pub(super) fn replay(
     };
     let assignments = BTreeMap::from([(
         variable.clone(),
-        query
-            .expressions
-            .surface(&term.simplify())
-            .map_err(model_error)?,
+        codec.surface(&term.simplify()).map_err(model_error)?,
     )]);
     if op == Finop::Forall {
         Ok(NaturalDeductionProof::UniversalElimination {

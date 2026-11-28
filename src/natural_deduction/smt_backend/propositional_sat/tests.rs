@@ -207,7 +207,17 @@ fn reference_rules<'a>(
             ]);
         }
         for rule in RULES {
-            if !owners && matches!(rule, UniversalIntroduction | ExistentialElimination) {
+            if !owners
+                && !matches!(
+                    rule,
+                    ImplicationIntroduction
+                        | ImplicationElimination
+                        | AndIntroduction
+                        | AndElimination
+                        | OrIntroduction
+                        | OrElimination
+                )
+            {
                 continue;
             }
             choices.push(query.proofs.applies_rule(slot, rule)?);
@@ -309,7 +319,13 @@ fn propositional_query<'a>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for (i, slot) in q.slots.iter().enumerate() {
-        for rule in [UniversalIntroduction, ExistentialElimination] {
+        for rule in [
+            UniversalIntroduction,
+            ExistentialElimination,
+            UniversalElimination,
+            ExistentialIntroduction,
+            EqualityReflexivity,
+        ] {
             q.solver.assert(q.rule(i, rule).not());
         }
         slot.output
@@ -727,3 +743,5 @@ fn disjunction_introduction_inside_both_cases_closes_the_proof() {
 }
 
 mod owners;
+
+mod instantiation;

@@ -13,7 +13,7 @@ impl SatQuery<'_> {
     }
     // A declaration's judgment term is always a leaf, including at term budget
     // zero. Its value is fixed by its unique owner and needs no occurrence row.
-    fn term_nonce(&self, decl: usize, nonce: usize) -> Bool {
+    pub(super) fn term_nonce(&self, decl: usize, nonce: usize) -> Bool {
         if decl == nonce {
             self.slots[decl].variable.clone()
         } else {

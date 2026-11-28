@@ -10,7 +10,7 @@ struct Row {
     tag: Vec<Bool>,
     fields: Vec<Label>,
 }
-type Edges = Vec<Vec<Vec<Bool>>>;
+pub(super) type Edges = Vec<Vec<Vec<Bool>>>;
 #[derive(Clone, Copy)]
 pub(super) enum Connective {
     Imp,
@@ -18,6 +18,7 @@ pub(super) enum Connective {
     Or,
     Forall,
     Exists,
+    Equality,
 }
 
 impl Row {
@@ -153,6 +154,32 @@ impl Tree {
         Ok(Some(Self { root, rows }))
     }
 
+    /// BFS destinations depend only on the root and the compound-field bits.
+    /// Routed copies can use these gates without reasserting source validity.
+    fn topology(&self) -> (Vec<Bool>, Edges) {
+        let cap = self.capacity();
+        let mut assigned = vec![Bool::from_bool(false); cap];
+        if let Some(first) = assigned.first_mut() {
+            *first = self.root[0].clone();
+        }
+        let mut active = Vec::with_capacity(cap);
+        let mut edges = Vec::with_capacity(cap);
+        for (i, row) in self.rows.iter().enumerate() {
+            active.push(assigned[i].clone());
+            let mut fields = Vec::with_capacity(row.fields.len());
+            for field in &row.fields {
+                let mut targets = vec![Bool::from_bool(false); cap];
+                for j in (i + 1..cap).rev() {
+                    targets[j] =
+                        Bool::and(&[field[0].clone(), assigned[j - 1].clone(), assigned[j].not()]);
+                    assigned[j] = Bool::or(&[assigned[j].clone(), targets[j].clone()]);
+                }
+                fields.push(targets);
+            }
+            edges.push(fields);
+        }
+        (active, edges)
+    }
     pub(super) fn symbolic(
         solver: &Solver,
         enabled: &Bool,
@@ -194,21 +221,17 @@ impl Tree {
                 solver.assert(tree.root[i + 1].not());
             }
         }
-        let mut assigned = vec![Bool::from_bool(false); cap];
+        let (active, edges) = tree.topology();
         if cap > 0 {
-            assigned[0] = tree.root[0].clone();
             solver.assert(
                 tree.root[0].implies(&result[0][kinds.iter().position(|k| *k == kind).unwrap()]),
             );
         } else {
             solver.assert(tree.root[0].not());
         }
-        let mut edges = Vec::new();
         for (i, row) in tree.rows.iter().enumerate() {
-            let active = assigned[i].clone();
-            choose(solver, &active, &row.tag);
-            let mut previous = active;
-            let mut destinations = Vec::new();
+            choose(solver, &active[i], &row.tag);
+            let mut previous = active[i].clone();
             for (p, field) in row.fields.iter().enumerate() {
                 let choices = tags(field);
                 let present = Bool::or(&choices);
@@ -238,13 +261,8 @@ impl Tree {
                     solver.assert(leaf.implies(&expected));
                     for j in i + 1..cap {
                         solver.assert(
-                            Bool::and(&[
-                                expected.clone(),
-                                field[0].clone(),
-                                assigned[j - 1].clone(),
-                                assigned[j].not(),
-                            ])
-                            .implies(&result[j][k]),
+                            Bool::and(&[expected.clone(), edges[i][p][j].clone()])
+                                .implies(&result[j][k]),
                         );
                     }
                 }
@@ -260,26 +278,8 @@ impl Tree {
                     )
                     .implies(&present),
                 );
-                solver.assert(field[0].implies(assigned[cap - 1].not()));
-                let dest: Vec<_> = (0..cap)
-                    .map(|j| {
-                        if j <= i {
-                            Bool::from_bool(false)
-                        } else {
-                            Bool::and(&[
-                                field[0].clone(),
-                                assigned[j - 1].clone(),
-                                assigned[j].not(),
-                            ])
-                        }
-                    })
-                    .collect();
-                for j in i + 1..cap {
-                    assigned[j] = Bool::or(&[assigned[j].clone(), dest[j].clone()]);
-                }
-                destinations.push(dest);
+                solver.assert(field[0].implies(Bool::or(&edges[i][p])));
             }
-            edges.push(destinations);
         }
         let depths = tree.depths(s, &edges);
         for k in s.bound.clone() {
@@ -339,7 +339,7 @@ impl Tree {
         }
         depths
     }
-    /// Depths include the outer quantifier, so index d is replaced at depth d+1.
+    #[cfg(test)]
     pub(super) fn opened_body(
         &self,
         s: &Syntax,
@@ -347,7 +347,34 @@ impl Tree {
         nonce: &[Bool],
         solver: &Solver,
     ) -> Self {
-        let enabled = Bool::or(nonce);
+        let root = Self::nonce_label(s, nonce);
+        self.open_operand(s, edges, &Bool::or(nonce), &root, solver)
+    }
+
+    fn nonce_label(s: &Syntax, nonce: &[Bool]) -> Label {
+        let mut root = label(s.leaves.len() + 2, None);
+        for (i, b) in s.nonce.clone().zip(nonce) {
+            root[i + 1] = b.clone();
+        }
+        root
+    }
+
+    pub(super) fn nonce_term(s: &Syntax, nonce: &[Bool]) -> Self {
+        Self {
+            root: Self::nonce_label(s, nonce),
+            rows: vec![],
+        }
+    }
+
+    /// Depths include the outer quantifier, so index d is replaced at depth d+1.
+    pub(super) fn open_operand(
+        &self,
+        s: &Syntax,
+        edges: &Edges,
+        enabled: &Bool,
+        replacement: &Label,
+        solver: &Solver,
+    ) -> Self {
         let mut transformed = self.clone();
         for (row, fields) in transformed.rows.iter_mut().zip(self.depths(s, edges)) {
             for (field, depth) in row.fields.iter_mut().zip(fields) {
@@ -366,16 +393,128 @@ impl Tree {
                     };
                     field[k + 1] = enabled.ite(&Bool::or(&[keep, decrement]), &original[k + 1]);
                 }
-                for (k, pick) in s.nonce.clone().zip(nonce) {
-                    field[k + 1] = Bool::or(&[
-                        original[k + 1].clone(),
-                        Bool::and(&[Bool::or(&replace), pick.clone()]),
-                    ]);
+                let insert = Bool::and(&[enabled.clone(), Bool::or(&replace)]);
+                for (bit, new) in field.iter_mut().zip(replacement) {
+                    *bit = insert.ite(new, &*bit);
                 }
             }
         }
         transformed.operand(1, edges, solver)
     }
+    /// A compound insertion appears as an impossible (all-true) field in both
+    /// aligned outer trees. The original source edges still describe the body.
+    pub(super) fn replacement_label(
+        &self,
+        s: &Syntax,
+        owner_nonce: &[Bool],
+        instantiates: &Bool,
+    ) -> Label {
+        Self::nonce_label(s, owner_nonce)
+            .iter()
+            .zip(&self.root)
+            .map(|(owner, bit)| {
+                instantiates.ite(&Bool::or(&[self.root[0].clone(), bit.clone()]), owner)
+            })
+            .collect()
+    }
+
+    pub(super) fn compound(&self) -> &Bool {
+        &self.root[0]
+    }
+
+    /// Grid entry (i,j) compares replacement row i with result row j. The
+    /// first child lookup is shared across all result parents at that position.
+    fn subtree_matches(&self, edges: &Edges, result: &Tree, result_edges: &Edges) -> Vec<Bool> {
+        let mut grid: Vec<Vec<Bool>> = vec![Vec::new(); self.rows.len()];
+        for i in (0..self.rows.len()).rev() {
+            let row = &self.rows[i];
+            let lookup: Vec<Vec<_>> = edges[i]
+                .iter()
+                .map(|targets| {
+                    (0..result.rows.len())
+                        .map(|l| {
+                            Bool::or(
+                                &(i + 1..self.rows.len())
+                                    .map(|k| Bool::and(&[targets[k].clone(), grid[k][l].clone()]))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            grid[i] = result
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(j, other)| {
+                    let mut checks = vec![Bool::or(&row.tag), same_row(row, other)];
+                    for (p, field) in row.fields.iter().enumerate() {
+                        let children = Bool::or(
+                            &(j + 1..result.rows.len())
+                                .map(|l| {
+                                    Bool::and(&[
+                                        result_edges[j][p][l].clone(),
+                                        lookup[p][l].clone(),
+                                    ])
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                        checks.push(field[0].implies(children));
+                    }
+                    Bool::and(&checks)
+                })
+                .collect();
+        }
+        grid.into_iter().next().unwrap_or_default()
+    }
+
+    /// Replace each selected occurrence of the entire term by the marker used
+    /// by open_operand. Alignment with the source fixes precisely which
+    /// occurrences are insertion sites (an equal subtree may occur elsewhere).
+    pub(super) fn outer_result(&self, term: &Tree, solver: &Solver) -> Self {
+        let (_, edges) = self.topology();
+        let matches = term.subtree_matches(&term.topology().1, self, &edges);
+        if matches.is_empty() {
+            return self.clone();
+        }
+        let sites: Vec<_> = matches
+            .iter()
+            .map(|equal| {
+                let site = Bool::fresh_const("inserted_term");
+                solver.assert(site.implies(Bool::and(&[term.root[0].clone(), equal.clone()])));
+                site
+            })
+            .collect();
+        let mut outer = self.clone();
+        let mut incoming = vec![vec![]; sites.len()];
+        incoming[0].push(self.root[0].clone());
+        let mut members = Vec::with_capacity(sites.len());
+        for (i, site) in sites.iter().enumerate() {
+            let reachable = Bool::or(&incoming[i]);
+            solver.assert(site.implies(&reachable));
+            let member = Bool::and(&[reachable, site.not()]);
+            for (p, field) in outer.rows[i].fields.iter_mut().enumerate() {
+                let mut inserted = Vec::new();
+                for j in i + 1..sites.len() {
+                    let edge = &edges[i][p][j];
+                    incoming[j].push(Bool::and(&[member.clone(), edge.clone()]));
+                    inserted.push(Bool::and(&[edge.clone(), sites[j].clone()]));
+                }
+                let mark = Bool::or(&inserted);
+                for bit in field {
+                    *bit = Bool::or(&[mark.clone(), bit.clone()]);
+                }
+            }
+            members.push(member);
+        }
+        let root = self
+            .root
+            .iter()
+            .map(|bit| Bool::or(&[sites[0].clone(), bit.clone()]))
+            .collect();
+        outer.filtered(root, &members, solver)
+    }
+
     pub(super) fn occurs(&self, s: &Syntax, nonce: usize) -> Bool {
         let bit = 1 + s.nonce.start + nonce;
         Bool::or(
@@ -426,6 +565,7 @@ impl Tree {
                     Connective::And => s.connective("Finite", Some("And")),
                     Connective::Or => s.connective("Finite", Some("Or")),
                     Connective::Forall => s.connective("Quantified", Some("Forall")),
+                    Connective::Equality => s.connective("Compare", Some("Eq")),
                     Connective::Exists => s.connective("Quantified", Some("Exists")),
                 }]
                 .clone()
@@ -476,20 +616,8 @@ impl Tree {
             .first()
             .map(|row| row.fields[position].clone())
             .unwrap_or_else(|| label(atoms, None));
-        let rows = self
-            .rows
-            .iter()
-            .map(|row| Row {
-                tag: (0..row.tag.len())
-                    .map(|_| Bool::fresh_const("aligned_tag"))
-                    .collect(),
-                fields: (0..row.fields.len()).map(|_| fresh_label(atoms)).collect(),
-            })
-            .collect();
-        let out = Self { root, rows };
         let mut members: Vec<Bool> = Vec::with_capacity(cap);
-        let mut count = label(cap, Some(0));
-        for (i, row) in self.rows.iter().enumerate() {
+        for i in 0..cap {
             let mut incoming = vec![edges[0][position][i].clone()];
             for (h, member) in members.iter().enumerate() {
                 let child = Bool::or(
@@ -501,6 +629,26 @@ impl Tree {
                 incoming.push(Bool::and(&[member.clone(), child]));
             }
             let member = Bool::or(&incoming);
+            members.push(member);
+        }
+        self.filtered(root, &members, solver)
+    }
+    fn filtered(&self, root: Label, members: &[Bool], solver: &Solver) -> Self {
+        let cap = self.rows.len();
+        let atoms = root.len() - 1;
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| Row {
+                tag: (0..row.tag.len())
+                    .map(|_| Bool::fresh_const("aligned_tag"))
+                    .collect(),
+                fields: (0..row.fields.len()).map(|_| fresh_label(atoms)).collect(),
+            })
+            .collect();
+        let out = Self { root, rows };
+        let mut count = label(cap, Some(0));
+        for (i, (row, member)) in self.rows.iter().zip(members).enumerate() {
             for (j, prior) in count.iter().take(i + 1).enumerate() {
                 solver.assert(
                     Bool::and(&[prior.clone(), member.clone()])
@@ -516,7 +664,6 @@ impl Tree {
                     member.ite(&increment, &count[j])
                 })
                 .collect();
-            members.push(member);
         }
         // count[k] means exactly k members. All rows at or beyond k are absent.
         let mut absent = Bool::from_bool(false);
