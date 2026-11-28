@@ -140,4 +140,4 @@ Refresh the Markdown and its adjacent ignored `smt_backend.timing.csv` together:
 REFRESH_SMT_REPORT=1 cargo test --lib backend_proof_snapshots -- --test-threads=1
 ```
 
-An ordinary run of that test checks the report while allowing elapsed times to vary.
+An ordinary run of that test checks the report while allowing elapsed times to vary. The [diameter-reduction comparison](../../docs/sat-diameter-reduction.md) gives per-case timings with the production shortcuts enabled and disabled.

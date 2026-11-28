@@ -31,7 +31,14 @@ fn implication_sat_alignment() {
         let v = codec.encode(expr).unwrap();
         Tree::ground(&v, &codec, &syntax, cap).unwrap().unwrap()
     };
-    let (source, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), &syntax, cap, Kind::Expr);
+    let (source, edges) = Tree::symbolic(
+        &solver,
+        &Bool::from_bool(true),
+        &syntax,
+        cap,
+        Kind::Expr,
+        true,
+    );
     solver.assert(source.same(&ground(&formula)));
     let a = source.operand(0, &edges, &solver);
     let b = source.operand(1, &edges, &solver);
@@ -205,7 +212,14 @@ fn direct_operand_records_and_capacity() {
     let atoms = ["p", "q"].map(Variable::new);
     let solver = z3::Tactic::new("sat").solver();
     let (mut codec, syntax) = test_codec(&atoms, 3, 3);
-    let (source, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), &syntax, 3, Kind::Expr);
+    let (source, edges) = Tree::symbolic(
+        &solver,
+        &Bool::from_bool(true),
+        &syntax,
+        3,
+        Kind::Expr,
+        true,
+    );
     solver.assert(
         source.same(
             &Tree::ground(&codec.encode(&repeated).unwrap(), &codec, &syntax, 3)
@@ -445,4 +459,32 @@ fn projection_checks_discarded_intermediate_formulas() {
             assert_eq!(result.unwrap().assumptions.len(), 1);
         }
     }
+}
+
+#[test]
+fn proof_active_shortcuts_follow_from_baseline() {
+    let c = context(&[atom("p")]);
+    let goal = and(vec![atom("p"); 2]);
+    let query =
+        SatQuery::build_with_shortcuts(&c, &goal, &SurfaceInterpreter, bounds(3, 1, 2, 2), false)
+            .unwrap();
+    let active = query
+        .slots
+        .iter()
+        .map(|s| s.active.clone())
+        .collect::<Vec<_>>();
+    let shortcuts = Solver::new();
+    propagation::active_shortcuts(&active, &shortcuts);
+    let clauses = shortcuts.get_assertions();
+    assert_eq!(clauses.len(), 1);
+    assert_eq!(
+        query.solver.check_assumptions(&[Bool::and(&clauses).not()]),
+        SatResult::Unsat
+    );
+    assert_eq!(
+        query
+            .solver
+            .check_assumptions(&[active[0].clone(), active[2].not()]),
+        SatResult::Sat
+    );
 }

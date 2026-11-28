@@ -136,7 +136,7 @@ fn full_constructor_roundtrip() {
         );
     }
     for kind in [Kind::Expr, Kind::Type] {
-        let (symbol, ..) = Tree::symbolic(&solver, &Bool::from_bool(true), &s, cap + 1, kind);
+        let (symbol, ..) = Tree::symbolic(&solver, &Bool::from_bool(true), &s, cap + 1, kind, true);
         for (tag, h) in s.heads.iter().enumerate().filter(|(_, h)| h.kind == kind) {
             let args = h
                 .fields
@@ -194,7 +194,7 @@ fn dependent_nested_opening_agrees_with_host() {
     codec.register_nonces(2);
     let s = Syntax::new(&codec, 4, 2);
     let solver = z3::Tactic::new("sat").solver();
-    let (tree, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), &s, 4, Kind::Expr);
+    let (tree, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), &s, 4, Kind::Expr, true);
     solver.assert(tree.same(&Tree::ground(&value, &codec, &s, 4).unwrap().unwrap()));
     let opened = tree.opened_body(
         &s,

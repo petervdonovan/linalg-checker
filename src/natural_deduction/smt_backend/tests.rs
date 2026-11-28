@@ -847,6 +847,16 @@ fn small_generated_queries_match_independent_search_dependencies_and_replay() {
 
 #[test]
 fn backend_proof_snapshots() {
+    proof_report(true);
+}
+
+#[test]
+#[ignore = "baseline for the diameter-reduction comparison"]
+fn proof_report_without_shortcuts() {
+    proof_report(false);
+}
+
+fn proof_report(shortcuts: bool) {
     let p = atom("p");
     let q = atom("q");
     let r = atom("r");
@@ -1325,7 +1335,18 @@ fn backend_proof_snapshots() {
             expressions,
             ..
         } = search_limits;
-        let result = find_proof(&c, &goal, &SurfaceInterpreter, search_limits, &timing);
+        let result = if shortcuts {
+            find_proof(&c, &goal, &SurfaceInterpreter, search_limits, &timing)
+        } else {
+            propositional_sat::find_proof_with_shortcuts(
+                &c,
+                &goal,
+                &SurfaceInterpreter,
+                search_limits,
+                &timing,
+                false,
+            )
+        };
         if compare_direct {
             assert!(
                 matches!(
@@ -1405,6 +1426,10 @@ fn backend_proof_snapshots() {
         sections.push(format!("# {name}\n\nContext:\n\n{}\n\nGoal: ${}$\n\nLimits: {n} rule slots, {capacity} premises per inference, finop arity {max_finop_arity}, {bound} root dependencies{expression_limits}{timeout}.\n\n{outcome}",if facts.is_empty(){"(empty)".to_owned()}else{facts.iter().map(|e|format!("- ${}$",e.as_latex())).collect::<Vec<_>>().join("\n")},goal.as_latex()));
     }
     assert_eq!(rows.len(), 50);
+    if !shortcuts {
+        println!("{}", rows.join("\n"));
+        return;
+    }
     let report = format!(
         "# SAT proof search timings
 

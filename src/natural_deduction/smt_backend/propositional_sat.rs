@@ -2,6 +2,7 @@
 use super::*;
 mod instantiation;
 mod owners;
+mod propagation;
 mod tree;
 use ProofRule::{
     AndElimination, AndIntroduction, EqualityReflexivity, ExistentialElimination,
@@ -63,6 +64,7 @@ struct Slot {
 }
 
 struct SatQuery<'a> {
+    shortcuts: bool,
     context: &'a ProofContext,
     checked: CheckedFormula,
     limits: SearchLimits,
@@ -81,11 +83,21 @@ struct SatQuery<'a> {
 }
 
 impl<'a> SatQuery<'a> {
+    #[cfg(test)]
     fn build(
         context: &'a ProofContext,
         goal: &Expr<()>,
         interpreter: &impl FormulaInterpreter,
         limits: SearchLimits,
+    ) -> Result<Self, SearchError> {
+        Self::build_with_shortcuts(context, goal, interpreter, limits, true)
+    }
+    fn build_with_shortcuts(
+        context: &'a ProofContext,
+        goal: &Expr<()>,
+        interpreter: &impl FormulaInterpreter,
+        limits: SearchLimits,
+        shortcuts: bool,
     ) -> Result<Self, SearchError> {
         let cap = limits.expressions.formula;
         if limits.timeout_ms == Some(0) {
@@ -180,7 +192,14 @@ impl<'a> SatQuery<'a> {
                     uses.push(routing.picks(Some((i, p)))[&source].clone());
                 }
             }
-            let (formula, _) = Tree::symbolic(&solver, &Bool::or(&uses), &syntax, cap, Kind::Expr);
+            let (formula, _) = Tree::symbolic(
+                &solver,
+                &Bool::or(&uses),
+                &syntax,
+                cap,
+                Kind::Expr,
+                shortcuts,
+            );
             inputs.push(Input {
                 formula: Some(formula.clone()),
                 premise: None,
@@ -214,6 +233,7 @@ impl<'a> SatQuery<'a> {
                     &syntax,
                     cap,
                     Kind::Expr,
+                    shortcuts,
                 );
                 let (ty, _) = Tree::symbolic(
                     &solver,
@@ -221,6 +241,7 @@ impl<'a> SatQuery<'a> {
                     &syntax,
                     bounds.ty,
                     Kind::Type,
+                    shortcuts,
                 );
                 Slot {
                     active,
@@ -239,6 +260,7 @@ impl<'a> SatQuery<'a> {
             assumptions.extend([Some(slot.output.clone()), None]);
         }
         let query = Self {
+            shortcuts,
             context,
             checked,
             limits,
@@ -328,6 +350,14 @@ impl<'a> SatQuery<'a> {
             solver.assert(at_most(&self.root_dependencies, bound));
         }
         self.ownership();
+        if self.shortcuts {
+            let active = self
+                .slots
+                .iter()
+                .map(|slot| slot.active.clone())
+                .collect::<Vec<_>>();
+            propagation::active_shortcuts(&active, solver);
+        }
         let mut incoming = vec![Vec::new(); self.slots.len()];
         for (i, slot) in self.slots.iter().enumerate() {
             if i == 0 {
@@ -355,7 +385,14 @@ impl<'a> SatQuery<'a> {
     fn constrain_slot(&self, i: usize, slot: &Slot, cap: usize, incoming: &mut [Vec<Bool>]) {
         let solver = &self.solver;
         let arity = self.limits.max_finop_arity;
-        let (major, edges) = Tree::symbolic(solver, &slot.inference, &self.syntax, cap, Kind::Expr);
+        let (major, edges) = Tree::symbolic(
+            solver,
+            &slot.inference,
+            &self.syntax,
+            cap,
+            Kind::Expr,
+            self.shortcuts,
+        );
         let instantiate = Bool::or(&[
             self.rule(i, UniversalElimination).clone(),
             self.rule(i, ExistentialIntroduction).clone(),
@@ -521,10 +558,21 @@ pub fn find_proof(
     limits: SearchLimits,
     timings: &Timings,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
+    find_proof_with_shortcuts(context, goal, interpreter, limits, timings, true)
+}
+
+pub(super) fn find_proof_with_shortcuts(
+    context: &ProofContext,
+    goal: &Expr<()>,
+    interpreter: &impl FormulaInterpreter,
+    limits: SearchLimits,
+    timings: &Timings,
+    shortcuts: bool,
+) -> Result<(CheckedFormula, Derivation), SearchError> {
     let _total = timings.scope("total_ms");
     let query = {
         let _build = timings.scope("query_ms");
-        SatQuery::build(context, goal, interpreter, limits)?
+        SatQuery::build_with_shortcuts(context, goal, interpreter, limits, shortcuts)?
     };
     let status = timings.check(&query.solver, "z3_sat_ms");
     check_status(status, query.solver.get_reason_unknown(), limits)?;

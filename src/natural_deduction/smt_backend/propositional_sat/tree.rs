@@ -156,7 +156,7 @@ impl Tree {
 
     /// BFS destinations depend only on the root and the compound-field bits.
     /// Routed copies can use these gates without reasserting source validity.
-    fn topology(&self) -> (Vec<Bool>, Edges) {
+    fn topology(&self, mut before_field: impl FnMut(&[Bool])) -> (Vec<Bool>, Edges) {
         let cap = self.capacity();
         let mut assigned = vec![Bool::from_bool(false); cap];
         if let Some(first) = assigned.first_mut() {
@@ -168,6 +168,7 @@ impl Tree {
             active.push(assigned[i].clone());
             let mut fields = Vec::with_capacity(row.fields.len());
             for field in &row.fields {
+                before_field(&assigned);
                 let mut targets = vec![Bool::from_bool(false); cap];
                 for j in (i + 1..cap).rev() {
                     targets[j] =
@@ -186,6 +187,7 @@ impl Tree {
         s: &Syntax,
         cap: usize,
         kind: Kind,
+        shortcuts: bool,
     ) -> (Self, Edges) {
         let tree = Self::record(s, cap);
         let tags = |field: &Label| field[..=s.leaves.len()].to_vec();
@@ -221,7 +223,15 @@ impl Tree {
                 solver.assert(tree.root[i + 1].not());
             }
         }
-        let (active, edges) = tree.topology();
+        let mut history = Vec::new();
+        let (active, edges) = tree.topology(|assigned| {
+            if shortcuts {
+                propagation::record_discovery(&mut history, assigned, solver);
+            }
+        });
+        if shortcuts {
+            propagation::active_shortcuts(&active, solver);
+        }
         if cap > 0 {
             solver.assert(
                 tree.root[0].implies(&result[0][kinds.iter().position(|k| *k == kind).unwrap()]),
@@ -472,8 +482,8 @@ impl Tree {
     /// by open_operand. Alignment with the source fixes precisely which
     /// occurrences are insertion sites (an equal subtree may occur elsewhere).
     pub(super) fn outer_result(&self, term: &Tree, solver: &Solver) -> Self {
-        let (_, edges) = self.topology();
-        let matches = term.subtree_matches(&term.topology().1, self, &edges);
+        let (_, edges) = self.topology(|_| {});
+        let matches = term.subtree_matches(&term.topology(|_| {}).1, self, &edges);
         if matches.is_empty() {
             return self.clone();
         }
@@ -716,5 +726,52 @@ impl Tree {
             return Err(invalid("unreachable expression rows"));
         }
         Ok(root)
+    }
+}
+
+#[test]
+fn expression_shortcuts_follow_from_baseline_and_use_pre_field_state() {
+    use super::super::tests::{and, atom};
+
+    let solver = z3::Tactic::new("sat").solver();
+    let mut codec = ExprDatatype::scoped("shortcut_tree", 3);
+    // The two compound fields of the root are separated by an inline leaf.
+    let value = codec
+        .encode(&and(vec![
+            and(vec![atom("p")]),
+            atom("q"),
+            and(vec![atom("r")]),
+        ]))
+        .unwrap();
+    let syntax = Syntax::new(&codec, 4, 0);
+    let expected = Tree::ground(&value, &codec, &syntax, 4).unwrap().unwrap();
+    let (tree, _) = Tree::symbolic(
+        &solver,
+        &Bool::fresh_const("enabled"),
+        &syntax,
+        4,
+        Kind::Expr,
+        false,
+    );
+    let shortcuts = Solver::new();
+    let mut history = Vec::new();
+    let (active, _) =
+        tree.topology(|assigned| propagation::record_discovery(&mut history, assigned, &shortcuts));
+    assert_eq!(history.len(), tree.capacity() * syntax.width);
+    propagation::active_shortcuts(&active, &shortcuts);
+    let clauses = shortcuts.get_assertions();
+    assert!(!clauses.is_empty());
+    assert_eq!(
+        solver.check_assumptions(&[Bool::and(&clauses).not()]),
+        SatResult::Unsat
+    );
+
+    solver.assert(tree.same(&expected));
+    assert_eq!(solver.check(), SatResult::Sat);
+    let model = solver.get_model().unwrap();
+    for (before, count) in history.iter().zip([1, 2, 2, 3]) {
+        for (j, bit) in before.iter().enumerate() {
+            assert_eq!(truth(&model, bit), j < count);
+        }
     }
 }
