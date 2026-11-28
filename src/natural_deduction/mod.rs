@@ -60,6 +60,13 @@ pub struct DisjunctionCase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NaturalDeductionProof {
     EqualityReflexivity,
+    Subst {
+        equality: ProofInput,
+        source: ProofInput,
+        /// Nonoverlapping paths in normalized syntax, in left-to-right order.
+        /// The empty path selects the formula root.
+        paths: Vec<Vec<usize>>,
+    },
     Assumption {
         assumption: AssumptionId,
     },

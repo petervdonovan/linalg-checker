@@ -40,6 +40,9 @@ impl NaturalDeductionProof {
             | Self::ImplicationIntroduction { premise, .. } => vec![premise],
             Self::ConjunctionIntroduction { premises }
             | Self::ExistentialIntroduction { premises, .. } => premises.iter().collect(),
+            Self::Subst {
+                equality, source, ..
+            } => vec![equality, source],
             Self::ExistentialElimination { source, .. } => vec![source],
             Self::ExistentialCaseElimination { source, case, .. } => vec![source, case],
             Self::ImplicationElimination {

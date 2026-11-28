@@ -94,6 +94,17 @@ pub(super) fn replay(
     conclusion: &Expr<()>,
 ) -> BTreeSet<AssumptionId> {
     match proof {
+        NaturalDeductionProof::Subst {
+            equality,
+            source,
+            paths,
+        } => {
+            let (eq, mut deps) = replay_input(c, equality);
+            let (from, other) = replay_input(c, source);
+            propositional_sat::subst::check_evidence(c, &eq, &from, conclusion, paths).unwrap();
+            deps.extend(other);
+            deps
+        }
         NaturalDeductionProof::EqualityReflexivity => {
             let RawExpr::CmpChain(chain) = &conclusion.raw else {
                 panic!("expected equality")

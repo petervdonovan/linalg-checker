@@ -28,6 +28,7 @@ enum ProofRule {
     UniversalIntroduction,
     ExistentialElimination,
     EqualityReflexivity,
+    Subst,
 }
 
 fn at_most(bits: &[Bool], bound: usize) -> Bool {

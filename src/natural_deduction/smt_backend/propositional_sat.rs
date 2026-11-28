@@ -5,16 +5,17 @@ pub(super) use bos::Bos;
 mod instantiation;
 mod owners;
 mod propagation;
+pub(super) mod subst;
 mod tree;
 use ProofRule::{
     AndElimination, AndIntroduction, EqualityReflexivity, ExistentialElimination,
     ExistentialIntroduction, ImplicationElimination, ImplicationIntroduction, OrElimination,
-    OrIntroduction, UniversalElimination, UniversalIntroduction,
+    OrIntroduction, Subst, UniversalElimination, UniversalIntroduction,
 };
 use instantiation::Judgment;
 use smt_dt::sat_schema::{Kind, Syntax};
 use tree::{Connective, Tree, operands};
-const RULES: [ProofRule; 11] = [
+const RULES: [ProofRule; 12] = [
     ImplicationIntroduction,
     ImplicationElimination,
     AndIntroduction,
@@ -26,6 +27,7 @@ const RULES: [ProofRule; 11] = [
     UniversalElimination,
     ExistentialIntroduction,
     EqualityReflexivity,
+    Subst,
 ];
 
 fn choose(solver: &Solver, present: &Bool, alternatives: &[Bool]) {
@@ -488,7 +490,7 @@ impl<'a> SatQuery<'a> {
                 OrIntroduction | OrElimination => Connective::Or,
                 UniversalIntroduction | UniversalElimination => Connective::Forall,
                 ExistentialElimination | ExistentialIntroduction => Connective::Exists,
-                EqualityReflexivity => Connective::Equality,
+                EqualityReflexivity | Subst => Connective::Equality,
             };
             solver.assert(tag.implies(major.has_tag(&self.syntax, connective)));
             if matches!(
@@ -513,7 +515,8 @@ impl<'a> SatQuery<'a> {
                     .chain(args.iter().take(arity).map(Tree::present))
                     .collect(),
                 EqualityReflexivity => vec![],
-                ImplicationElimination
+                Subst
+                | ImplicationElimination
                 | UniversalIntroduction
                 | UniversalElimination
                 | ExistentialIntroduction => vec![Bool::from_bool(true); 2],
@@ -530,7 +533,8 @@ impl<'a> SatQuery<'a> {
             for (p, ((present, input), needed)) in inputs.iter().zip(required).enumerate() {
                 solver.assert(tag.implies(present.eq(needed)));
                 let matches = match (rule, p) {
-                    (UniversalElimination, 0) => input.same(&major),
+                    (Subst, 1) => Bool::from_bool(true),
+                    (Subst | UniversalElimination, 0) => input.same(&major),
                     (UniversalElimination, 1) | (ExistentialIntroduction, 0 | 1) => {
                         Bool::from_bool(true)
                     }
@@ -556,6 +560,11 @@ impl<'a> SatQuery<'a> {
                     _ => Bool::from_bool(false),
                 };
                 solver.assert(Bool::and(&[tag.clone(), present.clone()]).implies(matches));
+            }
+            if *rule == Subst
+                && let Some((_, source)) = inputs.get(1)
+            {
+                solver.assert(tag.implies(source.substitution(&args[0], &args[1], &slot.output)));
             }
             if *rule == EqualityReflexivity {
                 solver.assert(tag.implies(args[0].same(&args[1])));
@@ -993,7 +1002,27 @@ impl SatQuery<'_> {
                     premises.push(evidence(pos, &derived, &mut ids)?);
                 }
             }
-            let (proof, deps) = self.replay(rule, &conclusion, premises, &ids, model)?;
+            let (proof, deps) = if rule == Subst {
+                let [(equality, mut deps), (source, other)]: [Evidence; 2] = premises
+                    .try_into()
+                    .map_err(|_| invalid("subst requires two formula premises"))?;
+                let eq = self.selected_formula(model, Some((i, 0)))?;
+                let from = self.selected_formula(model, Some((i, 1)))?;
+                let witness = subst::Rewrite::new(&self.syntax, &self.codec, &eq)?;
+                let paths = witness.paths(&from, &raw)?;
+                witness.check(&from, &raw, &paths)?;
+                deps.extend(other);
+                (
+                    NaturalDeductionProof::Subst {
+                        equality,
+                        source,
+                        paths,
+                    },
+                    deps,
+                )
+            } else {
+                self.replay(rule, &conclusion, premises, &ids, model)?
+            };
             if deps != bits(&slot.dependencies) {
                 return Err(invalid("inference dependency mismatch"));
             }

@@ -11,6 +11,7 @@ fn bullets(expressions: &[Expr<()>]) -> String {
 impl NaturalDeductionProof {
     fn rule_label(&self) -> &'static str {
         match self {
+            Self::Subst { .. } => "\\mathrm{subst}",
             Self::EqualityReflexivity => "\\mathrm{rfl}",
             Self::Reuse {
                 kind: ReuseKind::Elaborated,

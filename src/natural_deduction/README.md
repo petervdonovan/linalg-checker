@@ -88,7 +88,12 @@ surface membership statement.
 Z3's SAT tactic. It returns a checked goal and one independently replayed
 derivation for the caller to record. The Boolean query supports introduction
 and elimination for conjunction, disjunction, implication, universal and
-existential quantification, plus equality reflexivity.
+existential quantification, equality reflexivity, and forward equality substitution
+(`subst`). From `p = q` and `P(p,p)`, one substitution can derive `P(q,p)`,
+`P(p,q)`, or `P(q,q)`. It consumes two formula premises and one proof slot.
+The proof records the replaced occurrence paths, including an empty path for
+a whole-formula replacement. Replay checks them in scoped syntax so that
+substitution under a binder preserves free variables.
 
 ### Search limits
 

@@ -129,6 +129,29 @@ fn same_label(a: &Label, b: &Label) -> Bool {
     )
 }
 
+fn selected_match(targets: &[Bool], values: &[Bool]) -> Bool {
+    Bool::or(
+        &targets
+            .iter()
+            .zip(values)
+            .map(|(edge, value)| Bool::and(&[edge.clone(), value.clone()]))
+            .collect::<Vec<_>>(),
+    )
+}
+
+// Look up the selected source child across all result columns once per field.
+fn child_matches(targets: &[Bool], i: usize, grid: &[Vec<Bool>], columns: usize) -> Vec<Bool> {
+    (0..columns)
+        .map(|l| {
+            Bool::or(
+                &(i + 1..grid.len())
+                    .map(|k| Bool::and(&[targets[k].clone(), grid[k][l].clone()]))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>()
+}
+
 fn same_row(a: &Row, b: &Row) -> Bool {
     Bool::and(
         &std::iter::once(same_label(&a.tag, &b.tag))
@@ -533,6 +556,92 @@ impl Tree {
             .collect()
     }
 
+    /// Root and field matches for one equality operand. Inline fields have no
+    /// row of their own; compound fields select the matching preorder interval.
+    fn occurrence_matches(&self, pattern: &Tree, layout: &Layout) -> (Bool, Vec<Vec<Bool>>) {
+        let rows = pattern.replacement_matches(self, layout);
+        let leaf =
+            |label: &Label| Bool::and(&[pattern.root[0].not(), same_label(&pattern.root, label)]);
+        let root = Bool::or(&[
+            leaf(&self.root),
+            rows.first()
+                .cloned()
+                .unwrap_or_else(|| Bool::from_bool(false)),
+        ]);
+        let fields = self
+            .rows
+            .iter()
+            .zip(&layout.edges)
+            .map(|(row, edges)| {
+                row.fields
+                    .iter()
+                    .zip(edges)
+                    .map(|(field, targets)| {
+                        Bool::or(&[leaf(field), selected_match(targets, &rows)])
+                    })
+                    .collect()
+            })
+            .collect();
+        (root, fields)
+    }
+
+    /// Equality elimination with simultaneous replacement at a nonempty set
+    /// of disjoint expression positions. Descending preserves the constructor;
+    /// replacing a pair of roots consumes both complete subtrees.
+    pub(super) fn substitution(&self, lhs: &Tree, rhs: &Tree, result: &Tree) -> Bool {
+        let source_layout = self.layout();
+        let result_layout = result.layout();
+        let (source_root, left) = self.occurrence_matches(lhs, &source_layout);
+        let (result_root, right) = result.occurrence_matches(rhs, &result_layout);
+        let mut grid = vec![Vec::<Bool>::new(); self.capacity()];
+        for i in (0..self.capacity()).rev() {
+            let children: Vec<Vec<Bool>> = source_layout.edges[i]
+                .iter()
+                .map(|targets| child_matches(targets, i, &grid, result.capacity()))
+                .collect();
+            grid[i] = result
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(j, other)| {
+                    let row = &self.rows[i];
+                    let mut checks = vec![same_label(&row.tag, &other.tag)];
+                    for (p, field) in row.fields.iter().enumerate() {
+                        let replace = Bool::and(&[left[i][p].clone(), right[j][p].clone()]);
+                        let keep = Bool::and(&[
+                            same_label(field, &other.fields[p]),
+                            field[0]
+                                .implies(selected_match(&result_layout.edges[j][p], &children[p])),
+                        ]);
+                        checks.push(Bool::or(&[replace, keep]));
+                    }
+                    Bool::and(&checks)
+                })
+                .collect();
+        }
+        let descendants = grid
+            .first()
+            .and_then(|r| r.first())
+            .cloned()
+            .unwrap_or_else(|| Bool::from_bool(false));
+        let keep = Bool::and(&[
+            same_label(&self.root, &result.root),
+            self.root[0].implies(descendants),
+        ]);
+        let replace = Bool::and(&[source_root.clone(), result_root]);
+        // Distinct ordered trees require a replacement. For identical trees,
+        // a nonempty rewrite is possible exactly when lhs == rhs and lhs occurs.
+        let occurs = Bool::or(
+            &std::iter::once(source_root)
+                .chain(left.into_iter().flatten())
+                .collect::<Vec<_>>(),
+        );
+        Bool::and(&[
+            Bool::or(&[keep, replace]),
+            Bool::or(&[self.same(result).not(), Bool::and(&[lhs.same(rhs), occurs])]),
+        ])
+    }
+
     // Source edges and substitution sites refer to the original enclosing
     // binder. Opening changes leaf labels but never the source edge relation.
     pub(super) fn compound_opening(
@@ -552,40 +661,20 @@ impl Tree {
         // descend on both sides. A bound leaf switches to whole-term equality.
         let field_matches =
             |i: usize, p: usize, other: &Label, targets: &[Bool], child_matches: &[Bool]| {
-                let lookup = |values: &[Bool]| {
-                    Bool::or(
-                        &targets
-                            .iter()
-                            .zip(values)
-                            .map(|(a, b)| Bool::and(&[a.clone(), b.clone()]))
-                            .collect::<Vec<_>>(),
-                    )
-                };
                 sites[i][p].ite(
-                    &lookup(&matches),
+                    &selected_match(targets, &matches),
                     &Bool::and(&[
                         same_label(&self.rows[i].fields[p], other),
                         // The transformed label may be compound at a substitution site.
-                        self.rows[i].fields[p][0].implies(lookup(child_matches)),
+                        self.rows[i].fields[p][0].implies(selected_match(targets, child_matches)),
                     ]),
                 )
             };
-        let child_matches = |targets: &[Bool], i: usize, grid: &[Vec<Bool>]| {
-            (0..result.capacity())
-                .map(|l| {
-                    Bool::or(
-                        &(i + 1..self.capacity())
-                            .map(|k| Bool::and(&[targets[k].clone(), grid[k][l].clone()]))
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
         // Row zero is the enclosing quantifier. Only its body participates.
         for i in (1..self.capacity()).rev() {
             let children: Vec<_> = layout.edges[i]
                 .iter()
-                .map(|targets| child_matches(targets, i, &grid))
+                .map(|targets| child_matches(targets, i, &grid, result.capacity()))
                 .collect();
             grid[i] = result
                 .rows
@@ -600,7 +689,7 @@ impl Tree {
                 })
                 .collect();
         }
-        let children = child_matches(&layout.edges[0][1], 0, &grid);
+        let children = child_matches(&layout.edges[0][1], 0, &grid, result.capacity());
         let mut root_target = vec![Bool::from_bool(false); result.capacity()];
         if let Some(first) = root_target.first_mut() {
             *first = result.root[0].clone();

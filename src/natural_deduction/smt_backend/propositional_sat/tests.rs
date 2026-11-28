@@ -530,3 +530,5 @@ fn generated_disjunction_requires_boolean_literal_operands() {
         );
     }
 }
+
+mod substitution;
