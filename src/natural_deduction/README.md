@@ -141,3 +141,72 @@ REFRESH_SMT_REPORT=1 cargo test --lib backend_proof_snapshots -- --test-threads=
 ```
 
 An ordinary run of that test checks the report while allowing elapsed times to vary. The [diameter-reduction comparison](../../docs/sat-diameter-reduction.md) gives per-case timings with the production shortcuts enabled and disabled.
+
+### Bag-of-symbols experiment
+
+The production encoding summarizes each formula group by the set of leaf values
+it contains. Presence includes leaves under binders, inside types and in lists.
+For example, conjunction introduction equates the result's leaf set with the
+union of its present premises' sets. The extended experimental vocabulary also
+tracks compound constructors and operators. In that vocabulary the union for
+conjunction introduction includes the conjunction symbol itself.
+
+Each configuration below ran once in a fresh process on the same 50 cases with
+diameter shortcuts enabled. All three proved 39 cases and returned bounded UNSAT
+on 11, with no timeouts. Times are summed seconds.
+
+| Vocabulary | Build | Solve | Replay | Total |
+|---|---:|---:|---:|---:|
+| Off | 3.15 | 44.23 | 0.44 | 48.06 |
+| Leaves | 3.38 | 35.62 | 0.44 | 39.67 |
+| Leaves and constructors | 3.49 | 52.42 | 0.45 | 56.62 |
+
+The four-slot shared-descendant case accounts for most of the leaves-only gain:
+solve time fell from 9.88 s to 1.21 s. Adding constructors raised that case to
+16.27 s, although it improved nested case analysis from 8.05 s with leaves to
+6.07 s. Leaves only is the default based on aggregate total time.
+
+The comparison CSVs are saved alongside the [production report](snapshots/smt_backend.md).
+To repeat the experiment, run the ignored tests `proof_report_bos_off`,
+`proof_report_bos_leaves`, and `proof_report_bos_extended` in separate,
+sequential invocations of `cargo test --lib TEST_NAME -- --ignored --test-threads=1`.
+
+### Parallel SAT experiment
+
+The SAT tactic accepts a per-invocation `threads` parameter. Production uses
+one solver thread. On a Ryzen 5 5500U with Z3 5.0.0, six threads used multiple
+cores but took longer across the 50 report cases in each of three rounds.
+
+| Round | Run order | Solve, 1 thread | Solve, 6 threads | Total, 1 thread | Total, 6 threads |
+|---|---|---:|---:|---:|---:|
+| 1 | 1, 6 | 36.06 s | 45.94 s | 40.45 s | 50.33 s |
+| 2 | 6, 1 | 41.00 s | 55.17 s | 45.75 s | 59.63 s |
+| 3 | 1, 6 | 41.12 s | 59.08 s | 45.88 s | 63.88 s |
+
+Each configuration produced 39 SAT and 11 bounded UNSAT results in every
+round. All witnesses passed replay. The median aggregate total increased by
+30% with six threads. Median solve time for existential elimination with a
+local case proof improved from 15.42 s to 9.20 s. Process CPU time on that
+fixture averaged 4.34–4.52 cores across the six-thread invocations. The
+four-slot shared-descendant case slowed from 1.36 s to 9.18 s, the insufficient
+shared-descendant budget from 3.92 s to 6.29 s, and closed modus ponens from
+2.01 s to 3.96 s.
+
+The Linux benchmark runs one case at a time in a fresh process, with affinity
+to one logical CPU per physical core across six cores. Both configurations
+have a 5 GiB virtual address-space limit per case, two glibc allocation arenas,
+and a 30-second solver timeout. No case hit the memory or time limit. Phase
+timings exclude launching the process and setting up the fixture. Fresh
+processes also reset Z3's state for each case, so use the paired CSVs for this
+comparison. CPU samples use Linux process ticks over the timed query (100
+ticks per second on this host).
+
+Reproduce the six runs with `python3 scripts/benchmark_sat_threads.py`. The
+`--summarize-only` option regenerates per-case medians from the saved raw
+CSVs. To compare the median solve and total times from the repository root:
+
+```sh
+d=src/natural_deduction/snapshots/smt_backend.threads
+uv run scripts/compare_timings.py "$d-1.median.timing.csv" "$d-6.median.timing.csv" --column z3_sat_ms
+uv run scripts/compare_timings.py "$d-1.median.timing.csv" "$d-6.median.timing.csv" --column total_ms
+```

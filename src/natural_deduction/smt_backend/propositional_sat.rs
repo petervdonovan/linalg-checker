@@ -1,5 +1,7 @@
 //! Experimental Boolean-only bounded proof search over scoped expression trees.
 use super::*;
+mod bos;
+pub(super) use bos::Bos;
 mod instantiation;
 mod owners;
 mod propagation;
@@ -63,6 +65,22 @@ struct Slot {
     dependencies: Vec<Bool>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SolverOptions {
+    pub shortcuts: bool,
+    pub bos: Bos,
+    pub threads: std::num::NonZeroU32,
+}
+impl SolverOptions {
+    pub fn production() -> Self {
+        Self {
+            shortcuts: true,
+            bos: Bos::PRODUCTION,
+            threads: std::num::NonZeroU32::MIN,
+        }
+    }
+}
+
 struct SatQuery<'a> {
     shortcuts: bool,
     context: &'a ProofContext,
@@ -90,20 +108,34 @@ impl<'a> SatQuery<'a> {
         interpreter: &impl FormulaInterpreter,
         limits: SearchLimits,
     ) -> Result<Self, SearchError> {
-        Self::build_with_shortcuts(context, goal, interpreter, limits, true)
+        Self::build_with_options(
+            context,
+            goal,
+            interpreter,
+            limits,
+            SolverOptions::production(),
+        )
     }
-    fn build_with_shortcuts(
+    fn build_with_options(
         context: &'a ProofContext,
         goal: &Expr<()>,
         interpreter: &impl FormulaInterpreter,
         limits: SearchLimits,
-        shortcuts: bool,
+        options: SolverOptions,
     ) -> Result<Self, SearchError> {
+        let SolverOptions {
+            shortcuts,
+            bos,
+            threads,
+        } = options;
         let cap = limits.expressions.formula;
         if limits.timeout_ms == Some(0) {
             return Err(SearchError::InvalidOptions("timeout must be positive"));
         }
-        let solver = z3::Tactic::new("sat").solver();
+        let tactic = z3::Tactic::new("sat");
+        let mut sat_params = Params::new();
+        sat_params.set_u32("threads", threads.get());
+        let solver = tactic.with(&sat_params).solver();
         if let Some(ms) = limits.timeout_ms {
             let mut params = Params::new();
             params.set_u32("timeout", ms);
@@ -278,6 +310,11 @@ impl<'a> SatQuery<'a> {
             root_dependencies,
         };
         query.constrain(&target);
+        if bos != Bos::Off {
+            for clause in query.bos_clauses(bos) {
+                query.solver.assert(clause);
+            }
+        }
         Ok(query)
     }
 
@@ -558,21 +595,28 @@ pub fn find_proof(
     limits: SearchLimits,
     timings: &Timings,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
-    find_proof_with_shortcuts(context, goal, interpreter, limits, timings, true)
+    find_proof_with_options(
+        context,
+        goal,
+        interpreter,
+        limits,
+        timings,
+        SolverOptions::production(),
+    )
 }
 
-pub(super) fn find_proof_with_shortcuts(
+pub(super) fn find_proof_with_options(
     context: &ProofContext,
     goal: &Expr<()>,
     interpreter: &impl FormulaInterpreter,
     limits: SearchLimits,
     timings: &Timings,
-    shortcuts: bool,
+    options: SolverOptions,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
     let _total = timings.scope("total_ms");
     let query = {
         let _build = timings.scope("query_ms");
-        SatQuery::build_with_shortcuts(context, goal, interpreter, limits, shortcuts)?
+        SatQuery::build_with_options(context, goal, interpreter, limits, options)?
     };
     let status = timings.check(&query.solver, "z3_sat_ms");
     check_status(status, query.solver.get_reason_unknown(), limits)?;

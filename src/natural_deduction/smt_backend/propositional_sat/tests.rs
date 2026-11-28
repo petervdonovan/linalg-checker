@@ -465,9 +465,18 @@ fn projection_checks_discarded_intermediate_formulas() {
 fn proof_active_shortcuts_follow_from_baseline() {
     let c = context(&[atom("p")]);
     let goal = and(vec![atom("p"); 2]);
-    let query =
-        SatQuery::build_with_shortcuts(&c, &goal, &SurfaceInterpreter, bounds(3, 1, 2, 2), false)
-            .unwrap();
+    let query = SatQuery::build_with_options(
+        &c,
+        &goal,
+        &SurfaceInterpreter,
+        bounds(3, 1, 2, 2),
+        SolverOptions {
+            shortcuts: false,
+            bos: Bos::Off,
+            ..SolverOptions::production()
+        },
+    )
+    .unwrap();
     let active = query
         .slots
         .iter()

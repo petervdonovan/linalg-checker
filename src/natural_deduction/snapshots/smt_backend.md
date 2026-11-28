@@ -4,56 +4,56 @@ All times are milliseconds. A dash means the phase did not run.
 
 | Case | Outcome | Build | Solve | Replay | Total |
 |---|---|---:|---:|---:|---:|
-| Contextual reuse | SAT | 2.355 | 9.127 | 2.279 | 14.514 |
-| Binary introduction | SAT | 14.960 | 22.070 | 2.483 | 40.391 |
-| Three-premise introduction | SAT | 12.534 | 17.025 | 2.551 | 33.094 |
-| Nested introduction: insufficient slots | UNSAT | 23.106 | 37.220 | — | 62.325 |
-| Nested introduction: sufficient slots | SAT | 71.515 | 109.821 | 8.371 | 193.691 |
-| Flat conjunction: capacity two | UNSAT | 47.554 | 154.623 | — | 207.129 |
-| Flat conjunction: capacity three | SAT | 14.918 | 23.178 | 2.668 | 42.089 |
-| Repeated subproof | SAT | 91.819 | 273.480 | 17.245 | 391.962 |
-| Shared descendant: insufficient distinct-node budget | UNSAT | 340.152 | 4480.054 | — | 4841.403 |
-| Shared descendant: four distinct nodes | SAT | 491.393 | 10624.727 | 65.879 | 11218.254 |
-| Missing contextual premise | UNSAT | 27.503 | 89.865 | — | 120.254 |
-| Conjunction elimination | SAT | 26.985 | 50.300 | 4.779 | 84.710 |
-| Third conjunct of an n-ary assumption | SAT | 7.991 | 18.469 | 2.053 | 29.354 |
-| Nested conjunction elimination | SAT | 28.620 | 44.945 | 6.468 | 82.772 |
-| Projection under implication introduction | SAT | 27.103 | 46.756 | 6.714 | 82.852 |
-| Temporary assumption identity | SAT | 10.684 | 24.801 | 2.855 | 40.378 |
-| One temporary assumption used twice | SAT | 50.791 | 97.059 | 11.831 | 163.912 |
-| Vacuous inner discharge | SAT | 44.652 | 92.238 | 8.911 | 149.696 |
-| Nested discharges | SAT | 142.943 | 1684.693 | 23.768 | 1861.722 |
-| Independent closed branches | SAT | 124.179 | 373.049 | 23.541 | 531.624 |
-| Temporary assumption cannot escape a sibling | UNSAT | 79.600 | 257.197 | — | 344.601 |
-| Remaining ambient dependency | SAT | 47.831 | 112.202 | 9.315 | 173.403 |
-| Root dependency bound zero | UNSAT | 47.542 | 104.155 | — | 156.140 |
-| One ambient assumption used twice | SAT | 11.431 | 23.167 | 2.722 | 38.376 |
-| First disjunct | SAT | 7.583 | 13.693 | 2.029 | 24.037 |
-| Middle disjunct | SAT | 7.604 | 12.700 | 2.058 | 23.078 |
-| Last disjunct | SAT | 7.695 | 12.292 | 2.166 | 22.892 |
-| Nested disjunction introduction | SAT | 27.419 | 39.282 | 6.063 | 75.104 |
-| Disjunction under implication introduction | SAT | 28.322 | 39.585 | 6.248 | 76.410 |
-| Closed implication as a disjunct | SAT | 29.338 | 40.864 | 6.300 | 78.821 |
-| Disjunction has no established operand | UNSAT | 14.335 | 20.877 | — | 36.624 |
-| Disjunction does not eliminate | UNSAT | 14.735 | 21.081 | — | 37.198 |
-| Binary disjunction case analysis | SAT | 48.951 | 127.661 | 7.907 | 188.284 |
-| Ternary disjunction case analysis | SAT | 120.790 | 1429.909 | 13.539 | 1571.942 |
-| Nested case analysis | SAT | 125.091 | 10446.120 | 22.973 | 10604.549 |
-| Repeated disjuncts | SAT | 11.788 | 30.931 | 3.098 | 47.143 |
-| Case conclusion already in context | SAT | 12.472 | 19.882 | 2.615 | 36.228 |
-| Case analysis retains source dependencies | UNSAT | 11.727 | 18.310 | — | 31.272 |
-| Implication elimination | SAT | 9.653 | 16.028 | 2.304 | 28.961 |
-| Chained implication elimination | SAT | 19.731 | 32.382 | 4.070 | 57.878 |
-| Implication elimination under introduction | SAT | 60.518 | 142.067 | 11.511 | 218.589 |
-| Closed modus ponens | SAT | 144.794 | 498.920 | 26.044 | 679.859 |
-| Implication elimination blocked by dependency bound | UNSAT | 9.721 | 25.351 | — | 36.083 |
-| Universal elimination at a natural number | SAT | 46.522 | 82.418 | 9.848 | 142.582 |
-| Existential introduction with a natural witness | SAT | 44.198 | 93.787 | 13.993 | 156.614 |
-| Universal introduction after discharging a local assumption | SAT | 145.727 | 422.756 | 27.510 | 606.241 |
-| Universal reflexivity | SAT | 68.217 | 172.056 | 14.424 | 260.644 |
-| Existential elimination with a local case proof | SAT | 289.751 | 12595.226 | 39.936 | 12943.033 |
-| Existential introduction blocked by the exact type requirement | UNSAT | 25.845 | 51.543 | — | 79.517 |
-| Equality reflexivity with no premises | SAT | 6.412 | 14.778 | 1.700 | 23.576 |
+| Contextual reuse | SAT | 1.504 | 6.584 | 0.263 | 8.442 |
+| Binary introduction | SAT | 14.796 | 20.704 | 2.409 | 38.980 |
+| Three-premise introduction | SAT | 15.104 | 23.549 | 3.518 | 43.397 |
+| Nested introduction: insufficient slots | UNSAT | 27.120 | 34.679 | — | 64.134 |
+| Nested introduction: sufficient slots | SAT | 77.786 | 112.878 | 10.487 | 205.049 |
+| Flat conjunction: capacity two | UNSAT | 58.208 | 125.911 | — | 188.909 |
+| Flat conjunction: capacity three | SAT | 16.543 | 20.953 | 2.833 | 41.463 |
+| Repeated subproof | SAT | 96.107 | 187.376 | 14.981 | 305.185 |
+| Shared descendant: insufficient distinct-node budget | UNSAT | 369.421 | 4098.091 | — | 4490.612 |
+| Shared descendant: four distinct nodes | SAT | 566.587 | 1297.736 | 71.943 | 1970.472 |
+| Missing contextual premise | UNSAT | 35.609 | 93.819 | — | 133.271 |
+| Conjunction elimination | SAT | 34.091 | 88.077 | 8.683 | 134.143 |
+| Third conjunct of an n-ary assumption | SAT | 16.923 | 23.422 | 2.159 | 43.415 |
+| Nested conjunction elimination | SAT | 35.285 | 52.309 | 6.884 | 96.981 |
+| Projection under implication introduction | SAT | 31.627 | 48.329 | 8.012 | 90.966 |
+| Temporary assumption identity | SAT | 13.669 | 24.480 | 2.636 | 41.972 |
+| One temporary assumption used twice | SAT | 67.219 | 144.432 | 14.508 | 232.777 |
+| Vacuous inner discharge | SAT | 70.572 | 124.106 | 11.279 | 210.109 |
+| Nested discharges | SAT | 158.683 | 2246.538 | 28.913 | 2446.941 |
+| Independent closed branches | SAT | 148.224 | 393.039 | 32.545 | 586.982 |
+| Temporary assumption cannot escape a sibling | UNSAT | 97.635 | 304.268 | — | 410.942 |
+| Remaining ambient dependency | SAT | 59.135 | 118.034 | 11.028 | 192.674 |
+| Root dependency bound zero | UNSAT | 58.824 | 126.379 | — | 190.482 |
+| One ambient assumption used twice | SAT | 14.567 | 26.595 | 2.926 | 45.652 |
+| First disjunct | SAT | 9.418 | 15.650 | 2.603 | 28.448 |
+| Middle disjunct | SAT | 9.394 | 12.772 | 2.649 | 25.613 |
+| Last disjunct | SAT | 9.409 | 12.857 | 2.396 | 25.614 |
+| Nested disjunction introduction | SAT | 33.403 | 46.562 | 9.044 | 91.323 |
+| Disjunction under implication introduction | SAT | 33.469 | 46.335 | 7.623 | 89.764 |
+| Closed implication as a disjunct | SAT | 34.569 | 46.900 | 8.153 | 92.797 |
+| Disjunction has no established operand | UNSAT | 18.017 | 30.069 | — | 49.589 |
+| Disjunction does not eliminate | UNSAT | 18.470 | 22.942 | — | 43.209 |
+| Binary disjunction case analysis | SAT | 59.737 | 465.537 | 9.552 | 538.739 |
+| Ternary disjunction case analysis | SAT | 150.008 | 1893.007 | 16.001 | 2068.091 |
+| Nested case analysis | SAT | 143.419 | 9373.344 | 27.257 | 9556.125 |
+| Repeated disjuncts | SAT | 15.398 | 34.763 | 3.422 | 54.889 |
+| Case conclusion already in context | SAT | 15.235 | 21.408 | 2.943 | 40.915 |
+| Case analysis retains source dependencies | UNSAT | 14.191 | 20.496 | — | 36.227 |
+| Implication elimination | SAT | 11.580 | 17.737 | 2.321 | 32.834 |
+| Chained implication elimination | SAT | 23.968 | 36.851 | 5.370 | 68.494 |
+| Implication elimination under introduction | SAT | 72.170 | 598.948 | 13.886 | 689.964 |
+| Closed modus ponens | SAT | 171.922 | 2045.962 | 29.634 | 2259.047 |
+| Implication elimination blocked by dependency bound | UNSAT | 11.924 | 23.976 | — | 37.149 |
+| Universal elimination at a natural number | SAT | 54.368 | 80.943 | 11.839 | 151.685 |
+| Existential introduction with a natural witness | SAT | 51.230 | 79.512 | 10.922 | 146.144 |
+| Universal introduction after discharging a local assumption | SAT | 153.771 | 289.460 | 32.314 | 487.665 |
+| Universal reflexivity | SAT | 81.614 | 195.079 | 17.419 | 300.647 |
+| Existential elimination with a local case proof | SAT | 315.951 | 16274.868 | 45.927 | 16665.683 |
+| Existential introduction blocked by the exact type requirement | UNSAT | 32.202 | 56.369 | — | 90.898 |
+| Equality reflexivity with no premises | SAT | 7.859 | 16.480 | 1.909 | 27.012 |
 
 # Contextual reuse
 
@@ -1072,7 +1072,7 @@ Discharged assumptions:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{2}}}{p \implies q}\;(\land E_{1}) \qquad \dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{1}}}{p}\;(\land E_{2})}{q}\;(\Rightarrow E)}{\left(p \implies q\right) \land p \implies q}\;(\Rightarrow I\,[a_{1},a_{2}])
+\dfrac{\dfrac{\dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{1}}}{p \implies q}\;(\land E_{1}) \qquad \dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{2}}}{p}\;(\land E_{2})}{q}\;(\Rightarrow E)}{\left(p \implies q\right) \land p \implies q}\;(\Rightarrow I\,[a_{1},a_{2}])
 $$
 
 # Implication elimination blocked by dependency bound
@@ -1196,12 +1196,12 @@ Remaining assumptions (0): none.
 
 Generalized 1 parameter(s), discharging 0 assumption(s).
 
-- $w_{3}$ generalized as $x^{\prime}$
+- $w_{2}$ generalized as $x^{\prime}$
 
 Proof tree:
 
 $$
-\dfrac{\dfrac{}{w_{\text{3}} = w_{\text{3}}}\;(\mathrm{rfl})}{\forall x^{\prime} \in \mathbb{N}, x^{\prime} = x^{\prime}}\;(\forall I)
+\dfrac{\dfrac{}{w_{\text{2}} = w_{\text{2}}}\;(\mathrm{rfl})}{\forall x^{\prime} \in \mathbb{N}, x^{\prime} = x^{\prime}}\;(\forall I)
 $$
 
 # Existential elimination with a local case proof

@@ -562,6 +562,15 @@ impl Tree {
             rows: (0..cap).map(|_| Row::fresh(s)).collect(),
         }
     }
+    pub(super) fn labels(&self) -> impl Iterator<Item = &[Bool]> {
+        std::iter::once(&self.root)
+            .chain(self.rows.iter().flat_map(|row| &row.fields))
+            .map(Vec::as_slice)
+    }
+    pub(super) fn head_tags(&self) -> impl Iterator<Item = &[Bool]> {
+        self.rows.iter().map(|row| row.tag.as_slice())
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.rows.len()
     }

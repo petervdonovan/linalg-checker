@@ -847,16 +847,87 @@ fn small_generated_queries_match_independent_search_dependencies_and_replay() {
 
 #[test]
 fn backend_proof_snapshots() {
-    proof_report(true);
+    proof_report(Report::Production);
 }
 
 #[test]
 #[ignore = "baseline for the diameter-reduction comparison"]
 fn proof_report_without_shortcuts() {
-    proof_report(false);
+    proof_report(Report::WithoutShortcuts);
 }
 
-fn proof_report(shortcuts: bool) {
+#[test]
+#[ignore = "BoS timing baseline"]
+fn proof_report_bos_off() {
+    proof_report(Report::Bos(propositional_sat::Bos::Off));
+}
+#[test]
+#[ignore = "leaf presence timing"]
+fn proof_report_bos_leaves() {
+    proof_report(Report::Bos(propositional_sat::Bos::Leaves));
+}
+#[test]
+#[ignore = "leaf and constructor presence timing"]
+fn proof_report_bos_extended() {
+    proof_report(Report::Bos(propositional_sat::Bos::Extended));
+}
+
+#[test]
+#[ignore = "per-invocation SAT thread timing"]
+fn proof_report_sat_threads() {
+    let threads = std::env::var("SAT_BENCH_THREADS")
+        .unwrap()
+        .parse::<std::num::NonZeroU32>()
+        .unwrap();
+    let round = std::env::var("SAT_BENCH_ROUND")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(matches!(threads.get(), 1 | 6) && (1..=3).contains(&round));
+    let name = std::env::var("SAT_BENCH_CASE").expect("benchmark case name");
+    proof_report(Report::Threads {
+        threads,
+        round,
+        name,
+    });
+}
+
+enum Report {
+    Production,
+    WithoutShortcuts,
+    Bos(propositional_sat::Bos),
+    Threads {
+        threads: std::num::NonZeroU32,
+        round: usize,
+        name: String,
+    },
+}
+
+impl Report {
+    fn solver_options(&self) -> Option<propositional_sat::SolverOptions> {
+        let mut options = propositional_sat::SolverOptions::production();
+        match self {
+            Self::Production => return None,
+            Self::WithoutShortcuts => {
+                options.shortcuts = false;
+                options.bos = propositional_sat::Bos::Off;
+            }
+            Self::Bos(bos) => options.bos = *bos,
+            Self::Threads { threads, .. } => options.threads = *threads,
+        }
+        Some(options)
+    }
+}
+
+// Linux procfs reports user and system CPU ticks for the whole process,
+// including SAT worker threads. Skip the command name, which can contain spaces.
+fn process_cpu_ticks() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace().skip(11);
+    Some(fields.next()?.parse::<u64>().ok()? + fields.next()?.parse::<u64>().ok()?)
+}
+
+fn proof_report(report: Report) {
     let p = atom("p");
     let q = atom("q");
     let r = atom("r");
@@ -1318,12 +1389,16 @@ fn proof_report(shortcuts: bool) {
             };
             (name, facts, goal, search_limits, false)
         });
+    let options = report.solver_options();
     let mut sections = Vec::new();
     let mut records = Vec::new();
     let mut rows = Vec::new();
     for (name, facts, goal, mut search_limits, compare_direct) in
         propositional_cases.chain(quantifier_cases)
     {
+        if matches!(&report,Report::Threads{name:case,..} if case != name) {
+            continue;
+        }
         let c = context(&facts);
         search_limits.timeout_ms = Some(30_000);
         let timing = Timings::new(name, 0);
@@ -1335,18 +1410,22 @@ fn proof_report(shortcuts: bool) {
             expressions,
             ..
         } = search_limits;
-        let result = if shortcuts {
-            find_proof(&c, &goal, &SurfaceInterpreter, search_limits, &timing)
-        } else {
-            propositional_sat::find_proof_with_shortcuts(
+        let sample_cpu = matches!(report, Report::Threads { .. })
+            && name == "Existential elimination with a local case proof";
+        let before = sample_cpu.then(process_cpu_ticks).flatten();
+        let result = if let Some(options) = options {
+            propositional_sat::find_proof_with_options(
                 &c,
                 &goal,
                 &SurfaceInterpreter,
                 search_limits,
                 &timing,
-                false,
+                options,
             )
+        } else {
+            find_proof(&c, &goal, &SurfaceInterpreter, search_limits, &timing)
         };
+        let used_cpu = before.and_then(|start| process_cpu_ticks().map(|end| end - start));
         if compare_direct {
             assert!(
                 matches!(
@@ -1366,6 +1445,10 @@ fn proof_report(shortcuts: bool) {
             Err(SearchError::NoProofWithinBounds(_)) => "UNSAT",
             Err(SearchError::Timeout { .. }) => "Timeout",
             Err(SearchError::Unknown { .. }) => "Unknown",
+            Err(SearchError::InvalidModel(e)) if matches!(report, Report::Threads { .. }) => {
+                eprintln!("{name}: {e}");
+                "InvalidModel"
+            }
             Err(e) => panic!("{name}: {e}"),
         };
         let times = timing.times();
@@ -1375,6 +1458,18 @@ fn proof_report(shortcuts: bool) {
                 |v| format!("{:.3}", v.as_secs_f64() * 1000.),
             )
         };
+        if let Report::Threads { threads, round, .. } = &report {
+            let elapsed = |key| times.get(key).map_or(0.0, |d| d.as_secs_f64() * 1000.);
+            println!(
+                "SAT_BENCH_ROW {}",
+                serde_json::json!({
+                    "test_case":name,"max_dimension":0,"threads":threads.get(),"round":round,
+                    "outcome":status,"query_ms":elapsed("query_ms"),"z3_sat_ms":elapsed("z3_sat_ms"),
+                    "decode_ms":elapsed("decode_ms"),"total_ms":elapsed("total_ms"),"cpu_ticks":used_cpu
+                })
+            );
+            return;
+        }
         rows.push(format!(
             "| {name} | {status} | {} | {} | {} | {} |",
             ms("query_ms"),
@@ -1425,8 +1520,23 @@ fn proof_report(shortcuts: bool) {
             .map_or_else(String::new, |ms| format!(", {ms} ms solver timeout"));
         sections.push(format!("# {name}\n\nContext:\n\n{}\n\nGoal: ${}$\n\nLimits: {n} rule slots, {capacity} premises per inference, finop arity {max_finop_arity}, {bound} root dependencies{expression_limits}{timeout}.\n\n{outcome}",if facts.is_empty(){"(empty)".to_owned()}else{facts.iter().map(|e|format!("- ${}$",e.as_latex())).collect::<Vec<_>>().join("\n")},goal.as_latex()));
     }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/natural_deduction/snapshots/smt_backend.md");
+    assert!(
+        !matches!(report, Report::Threads { .. }),
+        "unknown benchmark case"
+    );
     assert_eq!(rows.len(), 50);
-    if !shortcuts {
+    if let Report::Bos(mode) = report {
+        std::fs::write(
+            path.with_extension(format!("bos-{}.timing.csv", mode.name())),
+            crate::timing::to_csv(records).unwrap(),
+        )
+        .unwrap();
+        println!("{}", rows.join("\n"));
+        return;
+    }
+    if matches!(report, Report::WithoutShortcuts) {
         println!("{}", rows.join("\n"));
         return;
     }
@@ -1444,8 +1554,6 @@ All times are milliseconds. A dash means the phase did not run.
         rows.join("\n"),
         sections.join("\n\n")
     );
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/natural_deduction/snapshots/smt_backend.md");
     if std::env::var("REFRESH_SMT_REPORT").as_deref() == Ok("1") {
         std::fs::write(
             path.with_extension("timing.csv"),
