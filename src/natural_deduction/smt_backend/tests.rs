@@ -1410,6 +1410,7 @@ fn proof_report(report: Report) {
     let mut sections = Vec::new();
     let mut records = Vec::new();
     let mut rows = Vec::new();
+    let mut timing_rows = Vec::new();
     for (name, facts, goal, mut search_limits, compare_direct) in
         propositional_cases.chain(quantifier_cases)
     {
@@ -1468,14 +1469,8 @@ fn proof_report(report: Report) {
             }
             Err(e) => panic!("{name}: {e}"),
         };
-        let times = timing.times();
-        let ms = |key: &str| {
-            times.get(key).map_or_else(
-                || "—".to_owned(),
-                |v| format!("{:.3}", v.as_secs_f64() * 1000.),
-            )
-        };
         if let Report::Threads { threads, round, .. } = &report {
+            let times = timing.times();
             let elapsed = |key| times.get(key).map_or(0.0, |d| d.as_secs_f64() * 1000.);
             println!(
                 "SAT_BENCH_ROW {}",
@@ -1487,13 +1482,23 @@ fn proof_report(report: Report) {
             );
             return;
         }
-        rows.push(format!(
-            "| {name} | {status} | {} | {} | {} | {} |",
-            ms("query_ms"),
-            ms("z3_sat_ms"),
-            ms("decode_ms"),
-            ms("total_ms")
-        ));
+        rows.push(format!("| {name} | {status} |"));
+        if matches!(report, Report::Bos(_) | Report::WithoutShortcuts) {
+            let times = timing.times();
+            let ms = |key: &str| {
+                times.get(key).map_or_else(
+                    || "—".to_owned(),
+                    |v| format!("{:.3}", v.as_secs_f64() * 1000.),
+                )
+            };
+            timing_rows.push(format!(
+                "| {name} | {status} | {} | {} | {} | {} |",
+                ms("query_ms"),
+                ms("z3_sat_ms"),
+                ms("decode_ms"),
+                ms("total_ms")
+            ));
+        }
         records.push(timing);
         let outcome = match result {
             Ok((_, d)) => {
@@ -1550,20 +1555,18 @@ fn proof_report(report: Report) {
             crate::timing::to_csv(records).unwrap(),
         )
         .unwrap();
-        println!("{}", rows.join("\n"));
+        println!("{}", timing_rows.join("\n"));
         return;
     }
     if matches!(report, Report::WithoutShortcuts) {
-        println!("{}", rows.join("\n"));
+        println!("{}", timing_rows.join("\n"));
         return;
     }
     let report = format!(
-        "# SAT proof search timings
+        "# SAT proof search results
 
-All times are milliseconds. A dash means the phase did not run.
-
-| Case | Outcome | Build | Solve | Replay | Total |
-|---|---|---:|---:|---:|---:|
+| Case | Outcome |
+|---|---|
 {}
 
 {}
@@ -1581,38 +1584,12 @@ All times are milliseconds. A dash means the phase did not run.
     } else {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
-            stable_report(&saved),
-            stable_report(&report),
+            saved, report,
             "refresh using REFRESH_SMT_REPORT=1 after reviewing changed proof results"
         );
     }
 }
 
-fn stable_report(report: &str) -> String {
-    report
-        .lines()
-        .map(|line| {
-            if !line.starts_with("| ") || line.starts_with("| Case |") {
-                return line.to_owned();
-            }
-            let mut fields = line
-                .trim_matches('|')
-                .split('|')
-                .map(str::trim)
-                .collect::<Vec<_>>();
-            assert_eq!(fields.len(), 6);
-            for field in &mut fields[2..] {
-                if *field != "—" {
-                    let n = field.parse::<f64>().expect("numeric phase timing");
-                    assert!(n.is_finite() && n >= 0.0);
-                    *field = "<ms>";
-                }
-            }
-            fields.join("|")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 #[test]
 fn frozen_comparison_chain_leaves_keep_literal_and_resolved_evidence() {
     let mut c = context(&[]);

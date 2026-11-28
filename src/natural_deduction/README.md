@@ -134,7 +134,7 @@ construction and replay. Solver assertions contain only Boolean operations.
 
 The [SAT proof-search report](snapshots/smt_backend.md) contains the 50
 benchmark cases, their effective bounds, outcomes, and decoded proofs. Each
-case has a 30-second solver timeout. Its timing row gives query construction
+case has a 30-second solver timeout. The timing CSV gives query construction
 (`query_ms`), solving (`z3_sat_ms`), model decoding and replay (`decode_ms`),
 and total search time (`total_ms`) in milliseconds. Context setup and report
 rendering are outside the timers.
@@ -145,7 +145,7 @@ Refresh the Markdown and its adjacent ignored `smt_backend.timing.csv` together:
 REFRESH_SMT_REPORT=1 cargo test --lib backend_proof_snapshots -- --test-threads=1
 ```
 
-An ordinary run of that test checks the report while allowing elapsed times to vary. The [diameter-reduction comparison](../../docs/sat-diameter-reduction.md) gives per-case timings with the production shortcuts enabled and disabled.
+An ordinary run of that test compares the generated Markdown with the committed snapshot. The [diameter-reduction comparison](../../docs/sat-diameter-reduction.md) gives per-case timings with the production shortcuts enabled and disabled.
 
 ### Bag-of-symbols experiment
 

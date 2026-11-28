@@ -1,59 +1,57 @@
-# SAT proof search timings
+# SAT proof search results
 
-All times are milliseconds. A dash means the phase did not run.
-
-| Case | Outcome | Build | Solve | Replay | Total |
-|---|---|---:|---:|---:|---:|
-| Contextual reuse | SAT | 6.368 | 21.591 | 0.498 | 28.678 |
-| Binary introduction | SAT | 39.216 | 30.808 | 2.790 | 74.283 |
-| Three-premise introduction | SAT | 19.932 | 40.513 | 5.403 | 68.241 |
-| Nested introduction: insufficient slots | UNSAT | 51.345 | 81.800 | — | 137.087 |
-| Nested introduction: sufficient slots | SAT | 132.653 | 279.639 | 19.258 | 440.586 |
-| Flat conjunction: capacity two | UNSAT | 106.714 | 730.177 | — | 842.247 |
-| Flat conjunction: capacity three | SAT | 18.412 | 30.674 | 4.642 | 55.825 |
-| Repeated subproof | SAT | 176.146 | 266.574 | 15.839 | 468.116 |
-| Shared descendant: insufficient distinct-node budget | UNSAT | 471.823 | 6293.558 | — | 6792.759 |
-| Shared descendant: four distinct nodes | SAT | 482.203 | 19978.440 | 54.412 | 20553.558 |
-| Missing contextual premise | UNSAT | 31.361 | 72.403 | — | 106.515 |
-| Conjunction elimination | SAT | 31.112 | 44.601 | 4.578 | 82.922 |
-| Third conjunct of an n-ary assumption | SAT | 8.960 | 18.112 | 1.830 | 29.716 |
-| Nested conjunction elimination | SAT | 29.203 | 41.233 | 4.950 | 77.586 |
-| Projection under implication introduction | SAT | 27.977 | 38.329 | 5.160 | 73.617 |
-| Temporary assumption identity | SAT | 12.993 | 20.964 | 2.477 | 37.564 |
-| One temporary assumption used twice | SAT | 60.009 | 85.720 | 8.167 | 157.886 |
-| Vacuous inner discharge | SAT | 53.857 | 87.075 | 7.832 | 152.876 |
-| Nested discharges | SAT | 153.756 | 421.344 | 19.234 | 604.990 |
-| Independent closed branches | SAT | 142.760 | 290.881 | 20.578 | 465.324 |
-| Temporary assumption cannot escape a sibling | UNSAT | 92.290 | 847.097 | — | 951.053 |
-| Remaining ambient dependency | SAT | 58.542 | 96.015 | 8.517 | 167.400 |
-| Root dependency bound zero | UNSAT | 54.916 | 117.085 | — | 176.402 |
-| One ambient assumption used twice | SAT | 13.530 | 22.302 | 2.569 | 39.490 |
-| First disjunct | SAT | 8.621 | 13.240 | 1.820 | 24.375 |
-| Middle disjunct | SAT | 8.817 | 11.063 | 1.907 | 22.509 |
-| Last disjunct | SAT | 8.802 | 10.833 | 1.784 | 22.139 |
-| Nested disjunction introduction | SAT | 29.278 | 35.019 | 5.112 | 71.531 |
-| Disjunction under implication introduction | SAT | 28.029 | 35.347 | 5.369 | 70.889 |
-| Closed implication as a disjunct | SAT | 28.108 | 34.986 | 5.235 | 70.528 |
-| Disjunction has no established operand | UNSAT | 15.618 | 24.344 | — | 41.497 |
-| Disjunction does not eliminate | UNSAT | 18.551 | 18.398 | — | 38.333 |
-| Binary disjunction case analysis | SAT | 51.074 | 76.871 | 7.068 | 139.012 |
-| Ternary disjunction case analysis | SAT | 115.880 | 1583.349 | 12.795 | 1720.095 |
-| Nested case analysis | SAT | 168.659 | 2950.868 | 19.705 | 3149.602 |
-| Repeated disjuncts | SAT | 14.136 | 24.961 | 2.800 | 43.204 |
-| Case conclusion already in context | SAT | 15.226 | 18.804 | 2.785 | 38.136 |
-| Case analysis retains source dependencies | UNSAT | 14.179 | 16.940 | — | 32.361 |
-| Implication elimination | SAT | 11.732 | 14.945 | 2.083 | 29.725 |
-| Chained implication elimination | SAT | 23.859 | 23.731 | 3.669 | 52.947 |
-| Implication elimination under introduction | SAT | 72.401 | 551.086 | 9.749 | 638.749 |
-| Closed modus ponens | SAT | 176.327 | 1847.576 | 21.158 | 2055.403 |
-| Implication elimination blocked by dependency bound | UNSAT | 11.647 | 23.891 | — | 37.206 |
-| Universal elimination at a natural number | SAT | 51.731 | 77.522 | 8.085 | 140.907 |
-| Existential introduction with a natural witness | SAT | 48.268 | 72.142 | 8.403 | 132.342 |
-| Universal introduction after discharging a local assumption | SAT | 153.769 | 412.998 | 23.487 | 601.129 |
-| Universal reflexivity | SAT | 74.366 | 187.732 | 11.207 | 278.863 |
-| Existential elimination with a local case proof | SAT | 301.873 | 14325.448 | 34.351 | 14679.779 |
-| Existential introduction blocked by the exact type requirement | UNSAT | 27.798 | 53.800 | — | 83.746 |
-| Equality reflexivity with no premises | SAT | 7.034 | 14.200 | 1.573 | 23.504 |
+| Case | Outcome |
+|---|---|
+| Contextual reuse | SAT |
+| Binary introduction | SAT |
+| Three-premise introduction | SAT |
+| Nested introduction: insufficient slots | UNSAT |
+| Nested introduction: sufficient slots | SAT |
+| Flat conjunction: capacity two | UNSAT |
+| Flat conjunction: capacity three | SAT |
+| Repeated subproof | SAT |
+| Shared descendant: insufficient distinct-node budget | UNSAT |
+| Shared descendant: four distinct nodes | SAT |
+| Missing contextual premise | UNSAT |
+| Conjunction elimination | SAT |
+| Third conjunct of an n-ary assumption | SAT |
+| Nested conjunction elimination | SAT |
+| Projection under implication introduction | SAT |
+| Temporary assumption identity | SAT |
+| One temporary assumption used twice | SAT |
+| Vacuous inner discharge | SAT |
+| Nested discharges | SAT |
+| Independent closed branches | SAT |
+| Temporary assumption cannot escape a sibling | UNSAT |
+| Remaining ambient dependency | SAT |
+| Root dependency bound zero | UNSAT |
+| One ambient assumption used twice | SAT |
+| First disjunct | SAT |
+| Middle disjunct | SAT |
+| Last disjunct | SAT |
+| Nested disjunction introduction | SAT |
+| Disjunction under implication introduction | SAT |
+| Closed implication as a disjunct | SAT |
+| Disjunction has no established operand | UNSAT |
+| Disjunction does not eliminate | UNSAT |
+| Binary disjunction case analysis | SAT |
+| Ternary disjunction case analysis | SAT |
+| Nested case analysis | SAT |
+| Repeated disjuncts | SAT |
+| Case conclusion already in context | SAT |
+| Case analysis retains source dependencies | UNSAT |
+| Implication elimination | SAT |
+| Chained implication elimination | SAT |
+| Implication elimination under introduction | SAT |
+| Closed modus ponens | SAT |
+| Implication elimination blocked by dependency bound | UNSAT |
+| Universal elimination at a natural number | SAT |
+| Existential introduction with a natural witness | SAT |
+| Universal introduction after discharging a local assumption | SAT |
+| Universal reflexivity | SAT |
+| Existential elimination with a local case proof | SAT |
+| Existential introduction blocked by the exact type requirement | UNSAT |
+| Equality reflexivity with no premises | SAT |
 
 # Contextual reuse
 
