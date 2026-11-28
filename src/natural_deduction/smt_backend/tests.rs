@@ -3070,7 +3070,12 @@ fn modus_ponens_rejects_malformed_models_and_renders_contextual_leaves() {
     }
 }
 
-fn typed_quantifier(op: Finop, name: &str, ty: TypeExpr<()>, body: Expr<()>) -> Expr<()> {
+pub(super) fn typed_quantifier(
+    op: Finop,
+    name: &str,
+    ty: TypeExpr<()>,
+    body: Expr<()>,
+) -> Expr<()> {
     let domain = Expr::new(RawExpr::Binop(
         crate::Binop::ElementOf,
         atom(name),

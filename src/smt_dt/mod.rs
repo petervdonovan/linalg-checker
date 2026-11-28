@@ -27,6 +27,7 @@
 
 pub(crate) mod bounded;
 mod proof;
+pub(crate) mod sat_schema;
 mod schema;
 mod scoped;
 pub(crate) use proof::PremiseUse;

@@ -9,6 +9,16 @@ fn run(c: &ProofContext, goal: &Expr<()>, limits: SearchLimits) -> Result<Deriva
     Ok(d)
 }
 
+fn test_codec(vars: &[Variable], cap: usize, arity: usize) -> (ExprDatatype, Syntax) {
+    let mut codec = ExprDatatype::scoped("tree_test", arity);
+    for v in vars {
+        codec
+            .encode(&Expr::<()>::new(RawExpr::Variable(v.clone())))
+            .unwrap();
+    }
+    let syntax = Syntax::new(&codec, cap, 0);
+    (codec, syntax)
+}
 #[test]
 fn implication_sat_alignment() {
     let atoms = ["p", "q", "r", "s"].map(Variable::new);
@@ -17,8 +27,12 @@ fn implication_sat_alignment() {
     let formula = implication(left.clone(), right.clone());
     let solver = z3::Tactic::new("sat").solver();
     let cap = 5;
-    let ground = |expr| Tree::ground(expr, &atoms, cap, 3).unwrap().unwrap();
-    let (source, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), atoms.len(), cap, 3);
+    let (mut codec, syntax) = test_codec(&atoms, cap, 3);
+    let mut ground = |expr: &Expr<()>| {
+        let v = codec.encode(expr).unwrap();
+        Tree::ground(&v, &codec, &syntax, cap).unwrap().unwrap()
+    };
+    let (source, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), &syntax, cap, Kind::Expr);
     solver.assert(source.same(&ground(&formula)));
     let a = source.operand(0, &edges, &solver);
     let b = source.operand(1, &edges, &solver);
@@ -32,7 +46,7 @@ fn implication_sat_alignment() {
         SatResult::Unsat
     );
     assert!(
-        Tree::ground(&formula, &atoms, cap - 1, 3)
+        Tree::ground(&codec.encode(&formula).unwrap(), &codec, &syntax, cap - 1)
             .unwrap()
             .is_none()
     );
@@ -72,7 +86,14 @@ fn implication_sat_examples_and_limits() {
     let c = context(&[compound.clone(), imp(compound, r.clone())]);
     run(&c, &r, quantified_limits(1, 2)).unwrap();
     assert!(matches!(
-        run(&c, &Expr::new(RawExpr::Monop(crate::Monop::Not, p)), limits),
+        run(
+            &c,
+            &Expr::new(RawExpr::CmpChain(crate::CmpChain {
+                start: Expr::new(RawExpr::NatLiteral(4)),
+                assertions: vec![(crate::Cmp::Eq, Expr::new(RawExpr::NatLiteral(4)))]
+            })),
+            limits
+        ),
         Err(SearchError::Encoding(smt_dt::Error::Unsupported(_)))
     ));
 }
@@ -159,6 +180,14 @@ fn native_reference<'a>(
     goal: &Expr<()>,
     limits: SearchLimits,
 ) -> Result<Query<'a>, SearchError> {
+    reference_rules(c, goal, limits, false)
+}
+fn reference_rules<'a>(
+    c: &'a ProofContext,
+    goal: &Expr<()>,
+    limits: SearchLimits,
+    owners: bool,
+) -> Result<Query<'a>, SearchError> {
     let query = Query::build_with_layouts(
         c,
         goal,
@@ -171,7 +200,16 @@ fn native_reference<'a>(
     )?;
     for slot in &query.slots {
         let mut choices = vec![query.proofs.is_unused(slot)?];
+        if owners {
+            choices.extend([
+                query.proofs.is_variable_declaration(slot)?,
+                query.proofs.is_case_declaration(slot)?,
+            ]);
+        }
         for rule in RULES {
+            if !owners && matches!(rule, UniversalIntroduction | ExistentialElimination) {
+                continue;
+            }
             choices.push(query.proofs.applies_rule(slot, rule)?);
         }
         query.solver.assert(Bool::or(&choices));
@@ -186,7 +224,10 @@ fn reference<'a>(
 ) -> Result<Query<'a>, SearchError> {
     let cap = limits.expressions.unwrap().formula;
     let mut native = limits;
-    native.expressions.as_mut().unwrap().formula = cap * (1 + limits.max_finop_arity);
+    // The explicit finite domain below supplies the full occurrence bound for
+    // this propositional oracle. Its unused quantifier branches would only add
+    // unconstrained selectors and model-search work.
+    native.expressions = None;
     let mut q = native_reference(c, goal, native)?;
     let mut variables: Vec<_> = c
         .types
@@ -251,6 +292,37 @@ fn reference<'a>(
     }
     Ok(q)
 }
+fn propositional_query<'a>(
+    c: &'a ProofContext,
+    goal: &Expr<()>,
+    limits: SearchLimits,
+) -> Result<SatQuery<'a>, SearchError> {
+    let mut q = SatQuery::build(c, goal, &SurfaceInterpreter, limits)?;
+    let variables = c
+        .types
+        .types
+        .iter()
+        .filter(|(_, ty)| **ty == TypeExpr::Bool)
+        .map(|(v, _)| {
+            q.codec
+                .encode(&Expr::<()>::new(RawExpr::Variable(v.clone())))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (i, slot) in q.slots.iter().enumerate() {
+        for rule in [UniversalIntroduction, ExistentialElimination] {
+            q.solver.assert(q.rule(i, rule).not());
+        }
+        slot.output
+            .restrict_propositional(&q.solver, &q.syntax, &variables);
+    }
+    for temp in q.inputs.iter().filter(|input| input.premise.is_none()) {
+        temp.formula
+            .as_ref()
+            .unwrap()
+            .restrict_propositional(&q.solver, &q.syntax, &variables);
+    }
+    Ok(q)
+}
 fn compare(c: &ProofContext, goal: &Expr<()>, limits: SearchLimits) {
     let status = match reference(c, goal, limits) {
         Ok(baseline) => {
@@ -266,8 +338,15 @@ fn compare(c: &ProofContext, goal: &Expr<()>, limits: SearchLimits) {
         Err(SearchError::NoProofWithinBounds(_)) => SatResult::Unsat,
         Err(e) => panic!("{e}"),
     };
-    let actual = match run(c, goal, limits) {
-        Ok(_) => SatResult::Sat,
+    let actual = match propositional_query(c, goal, limits) {
+        Ok(q) => {
+            let status = q.solver.check();
+            if status == SatResult::Sat {
+                let d = q.decode(&q.solver.get_model().unwrap()).unwrap();
+                assert_eq!(replay(c, &d.proof, goal), d.assumptions);
+            }
+            status
+        }
         Err(SearchError::NoProofWithinBounds(_)) => SatResult::Unsat,
         Err(e) => panic!("{e}"),
     };
@@ -419,7 +498,7 @@ fn compare_propositional_sat_times() {
                     );
                 };
             if sat {
-                let query = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
+                let query = propositional_query(&c, &goal, limits).unwrap();
                 measure(&query.solver, &|model| query.decode(model));
             } else {
                 let query = native_reference(&c, &goal, limits).unwrap();
@@ -479,9 +558,18 @@ fn direct_operand_records_and_capacity() {
     unsat(&c, &repeated, bounds(0, 2, 2, 0));
     let atoms = ["p", "q"].map(Variable::new);
     let solver = z3::Tactic::new("sat").solver();
-    let (source, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), 2, 3, 3);
-    solver.assert(source.same(&Tree::ground(&repeated, &atoms, 3, 3).unwrap().unwrap()));
-    let operand = Tree::ground(&nested, &atoms, 3, 3).unwrap().unwrap();
+    let (mut codec, syntax) = test_codec(&atoms, 3, 3);
+    let (source, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), &syntax, 3, Kind::Expr);
+    solver.assert(
+        source.same(
+            &Tree::ground(&codec.encode(&repeated).unwrap(), &codec, &syntax, 3)
+                .unwrap()
+                .unwrap(),
+        ),
+    );
+    let operand = Tree::ground(&codec.encode(&nested).unwrap(), &codec, &syntax, 3)
+        .unwrap()
+        .unwrap();
     for i in 0..2 {
         let arg = source.operand(i, &edges, &solver);
         solver.assert(arg.same(&operand));
@@ -567,7 +655,10 @@ fn pinned_cases_preserve_major_and_other_branches() {
         c.record(c.check(&p).unwrap(), vec![], vec![from_q])
             .unwrap();
         let query = SatQuery::build(&c, &p, &SurfaceInterpreter, bounds(1, 1, 2, 3)).unwrap();
-        assert_eq!(query.assumptions.len(), query.ambient.len() + 2);
+        assert_eq!(
+            query.assumptions.len(),
+            query.ambient.len() + 2 + 2 * query.slots.len()
+        );
         let leaf = |formula: &Expr<()>, needs_p: bool| {
             query
                 .inputs
@@ -634,3 +725,5 @@ fn disjunction_introduction_inside_both_cases_closes_the_proof() {
     let proof = run(&context(&[]), &goal, limits).unwrap();
     assert!(proof.assumptions.is_empty());
 }
+
+mod owners;

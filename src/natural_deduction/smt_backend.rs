@@ -34,12 +34,12 @@ pub struct SearchLimits {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpressionLimits {
-    /// Non-leaf formula occurrences. QF_DT includes list cells; propositional SAT
-    /// counts one occurrence per connective, with direct operands.
+    /// Non-leaf formula occurrences. SAT uses direct finite-operator operands; QF_DT also
+    /// charges their list cells. Both charge ordinary list cells.
     pub formula: usize,
-    /// Distinct non-leaf values in a judgment's term.
+    /// Judgment term capacity (SAT occurrences, QF_DT distinct values).
     pub term: usize,
-    /// Distinct non-leaf values in a judgment's type.
+    /// Judgment type capacity (SAT occurrences, QF_DT distinct values).
     pub ty: usize,
 }
 #[derive(Debug)]
