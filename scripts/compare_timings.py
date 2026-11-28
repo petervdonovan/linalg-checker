@@ -70,7 +70,16 @@ def main() -> None:
         for name, dimension in cases
     ]
     chart = go.Figure()
+    summaries = []
     for label, path, run in (("Older", args.older, older), ("Newer", args.newer, newer)):
+        total_seconds = sum(run.values()) / 1000
+        over_one_second = sum(value > 1000 for value in run.values())
+        summary = (
+            f"{total_seconds:.3f} s total, "
+            f"examples over 1 s: {over_one_second}"
+        )
+        print(f"{label} ({path.name}): {summary}")
+        summaries.append(f"{label}: {summary}")
         zeros = sum(value == 0 for value in run.values())
         if zeros:
             print(f"{path}: {zeros} zero timings omitted from the log axis", file=sys.stderr)
@@ -82,7 +91,11 @@ def main() -> None:
             hovertemplate="%{customdata}<br>%{y:.5g} ms",
         )
     chart.update_layout(
-        title=f"Timing comparison · {args.column}",
+        title=dict(
+            text=f"Timing comparison · {args.column}",
+            subtitle=dict(text="<br>".join(summaries)),
+            automargin=True,
+        ),
         barmode="group",
         xaxis=dict(tickmode="array", tickvals=positions, ticktext=labels, tickangle=-90),
         yaxis=dict(title="Time (ms)", type="log"),
