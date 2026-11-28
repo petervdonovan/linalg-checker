@@ -134,10 +134,10 @@ pub fn at_most(bits: &[Bool], bound: usize) -> Bool {
     Bool::and(&constraints)
 }
 
-struct PremisePosition {
-    present: Bool,
-    child: Datatype,
-    last: Bool,
+pub(crate) struct PremisePosition {
+    pub(crate) present: Bool,
+    pub(crate) child: Datatype,
+    pub(crate) last: Bool,
 }
 
 pub struct ProofDatatype {
@@ -832,7 +832,7 @@ impl ProofDatatype {
             )?),
         ]))
     }
-    fn empty_premises(&self, node: &Datatype) -> Bool {
+    pub(crate) fn empty_premises(&self, node: &Datatype) -> Bool {
         let premises = self.proof.variants[3].accessors[2].apply(&[node]);
         self.list.variants[0]
             .tester
@@ -843,7 +843,7 @@ impl ProofDatatype {
 
     /// Unroll semantic proof-premise positions once, guarding every list selector.
     /// `last` also checks termination, so a tail cannot hide additional children.
-    fn premise_positions(
+    pub(crate) fn premise_positions(
         &self,
         node: &Datatype,
         capacity: usize,

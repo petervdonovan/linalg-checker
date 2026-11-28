@@ -171,27 +171,27 @@ struct FormulaGroup {
     occurrence: Occurrence,
 }
 
-struct Opening {
+struct Opening<'a> {
     guard: Bool,
-    source: Option<Datatype>,
+    source: Option<Route<'a>>,
     body: Datatype,
     term: Datatype,
     result: Datatype,
-    result_source: Option<Datatype>,
+    result_source: Option<Route<'a>>,
     binder: Finop,
 }
 
 fn route_output(
     traversal: &Traversal<'_>,
-    candidates: &[&(&Datatype, FormulaGroup)],
+    candidates: &[&(SourceRef<'_>, FormulaGroup)],
     selected: &Group,
     guard: &Bool,
-    source: &Datatype,
+    source: Route<'_>,
     assertions: &mut Vec<Bool>,
 ) {
     let mut sources = Vec::new();
     for (candidate, group) in candidates {
-        let matches = source.eq(*candidate);
+        let matches = source.matches(*candidate);
         let pick = Bool::and(&[guard.clone(), matches.clone()]);
         assertions.push(pick.implies(&group.occurrence.available));
         traversal.route_formula(&pick, selected, &group.group, assertions);
@@ -215,7 +215,8 @@ pub(super) fn constraints(
     max_premises: usize,
     ambient_count: usize,
     size_constraints: bool,
-) -> Result<(RuleSet, Vec<Datatype>, Vec<Bool>), SearchError> {
+    routing: Option<&Routing>,
+) -> Result<(RuleSet, Vec<SourceIndex>, Vec<Bool>), SearchError> {
     let n = slots.len();
     let universal_target = expressions
         .binder(target, Finop::Forall)?
@@ -247,13 +248,17 @@ pub(super) fn constraints(
             occurrence: Occurrence { available, bits },
         }
     };
-    for leaf in leaves {
+    for (index, leaf) in leaves.iter().enumerate() {
+        let source = SourceRef {
+            index: SourceIndex::Leaf(index),
+            value: &leaf.value,
+        };
         let root = proofs.conclusion(&leaf.value)?.simplify();
         if leaf.premise.is_some() {
             if let Some(group) = traversal.concrete_formula(&root, bounds.formula) {
-                allowed.push(leaf.value.clone());
+                allowed.push(source.index);
                 candidates.push((
-                    &leaf.value,
+                    source,
                     FormulaGroup {
                         root,
                         group,
@@ -262,24 +267,27 @@ pub(super) fn constraints(
                 ));
             }
         } else {
-            allowed.push(leaf.value.clone());
+            allowed.push(source.index);
             if freshness || (n >= 2 && max_premises >= 2 && !judgments.is_empty()) {
                 let selected = Bool::fresh_const("temporary_formula_group_used");
                 let formula = symbolic(root, selected, bounds.formula, &mut assertions);
                 rules.assumptions.push(formula.occurrence.clone());
-                candidates.push((&leaf.value, formula));
+                candidates.push((source, formula));
             } else {
                 rules.assumptions.push(Occurrence::absent(n));
             }
         }
     }
-    allowed.extend(judgments.iter().map(|j| j.value.clone()));
+    allowed.extend((0..judgments.len()).map(SourceIndex::Judgment));
 
     let mut domain_sizes = Vec::new();
     if size_constraints {
-        domain_sizes.extend(judgments.iter().map(|judgment| {
+        domain_sizes.extend(judgments.iter().enumerate().map(|(index, judgment)| {
             (
-                &judgment.value,
+                SourceRef {
+                    index: SourceIndex::Judgment(index),
+                    value: &judgment.value,
+                },
                 formula_size::Size::concrete(judgment.domain_size),
             )
         }));
@@ -319,7 +327,10 @@ pub(super) fn constraints(
                 traversal.occurrences(&ty, &type_group, &local_judgment, &mut assertions);
             if size_constraints && index > 0 {
                 domain_sizes.push((
-                    slot,
+                    SourceRef {
+                        index: SourceIndex::Slot(index),
+                        value: slot,
+                    },
                     formula_size::Size::from_group(traversal, &type_group, local_judgment.clone()),
                 ));
             }
@@ -338,16 +349,25 @@ pub(super) fn constraints(
         }
         groups.push(formula);
     }
-    candidates.extend(slots.iter().zip(&groups).map(|(slot, group)| {
-        (
-            slot,
-            FormulaGroup {
-                root: group.root.clone(),
-                group: group.group.clone(),
-                occurrence: group.occurrence.clone(),
-            },
-        )
-    }));
+    candidates.extend(
+        slots
+            .iter()
+            .zip(&groups)
+            .enumerate()
+            .map(|(index, (slot, group))| {
+                (
+                    SourceRef {
+                        index: SourceIndex::Slot(index),
+                        value: slot,
+                    },
+                    FormulaGroup {
+                        root: group.root.clone(),
+                        group: group.group.clone(),
+                        occurrence: group.occurrence.clone(),
+                    },
+                )
+            }),
+    );
 
     let mut owners_by_declaration = vec![Vec::new(); n];
     let mut all_rules = Vec::new();
@@ -359,20 +379,21 @@ pub(super) fn constraints(
         let premise_candidates = candidates
             .iter()
             .filter(|(candidate, _)| {
+                if routing.is_some() && matches!(candidate.index, SourceIndex::Slot(j) if j <= index) {
+                    return false;
+                }
                 if !traversal.formula_trees() {
                     return true;
                 }
-                // Every premise is a strict subterm of its inference and of
-                // the root. A root quantifier rule cannot discharge an
-                // ordinary temporary assumption used as a direct premise.
-                *candidate != slot
-                    && *candidate != &slots[0]
-                    && (index != 0
-                        || !leaves
-                            .iter()
-                            .any(|leaf| leaf.premise.is_none() && &leaf.value == *candidate))
+                // A root quantifier rule cannot discharge a direct temporary
+                // premise. Neither the root nor the parent can be its child.
+                candidate.value != slot
+                    && candidate.value != &slots[0]
+                    && !(index == 0 && matches!(candidate.index, SourceIndex::Leaf(i) if leaves[i].premise.is_none()))
             })
             .collect::<Vec<_>>();
+        let premise_route =
+            |position, value| routing::route(routing, Some((index, position)), value);
         let premise_cases = proofs.premise_cases(slot, max_premises.min(3))?;
         let has_local_judgment = n >= 3; // a consuming inference, an owner and a declaration
         let mut application_checks = Vec::new();
@@ -426,7 +447,7 @@ pub(super) fn constraints(
                 ordinary.extend([elimination.clone(), introduction.clone()]);
                 openings.push(Opening {
                     guard: elimination,
-                    source: Some(premises[0].clone()),
+                    source: Some(premise_route(0, &premises[0])),
                     body: forall_body,
                     term: term.clone(),
                     result: conclusion.clone(),
@@ -439,7 +460,7 @@ pub(super) fn constraints(
                     body: exists_body,
                     term,
                     result: major,
-                    result_source: Some(premises[0].clone()),
+                    result_source: Some(premise_route(0, &premises[0])),
                     binder: Finop::Exists,
                 });
             }
@@ -460,12 +481,21 @@ pub(super) fn constraints(
                 if guard.as_bool() != Some(false) {
                     let choices = slots
                         .iter()
-                        .map(|candidate| declaration.eq(candidate))
+                        .enumerate()
+                        .map(|(j, candidate)| {
+                            premise_route(0, declaration).matches(SourceRef {
+                                index: SourceIndex::Slot(j),
+                                value: candidate,
+                            })
+                        })
                         .collect::<Vec<_>>();
-                    if index == 0 {
+                    if index == 0 && routing.is_none() {
                         assertions.push(guard.implies(&choices[1]));
                     }
                     for (j, choice) in choices.iter().enumerate().skip(1) {
+                        if choice.as_bool() == Some(false) {
+                            continue;
+                        }
                         let owns = Bool::and(&[guard.clone(), choice.clone()]);
                         assertions.push(owns.implies(declaration.eq(proofs.variable_declaration(&expressions.nonce(j), &domain))));
                         assertions.push(owns.implies(own_group.occurrence.bits[j].not()));
@@ -484,7 +514,7 @@ pub(super) fn constraints(
                         body,
                         term,
                         result: proofs.conclusion(&premises[1])?,
-                        result_source: Some(premises[1].clone()),
+                        result_source: Some(premise_route(1, &premises[1])),
                         binder: Finop::Forall,
                     });
                 }
@@ -511,14 +541,22 @@ pub(super) fn constraints(
                 ],
             )?;
             for (j, candidate) in slots.iter().enumerate().skip(1) {
-                owners_by_declaration[j]
-                    .push(Bool::and(&[guard.clone(), declaration.eq(candidate)]));
+                let choice = premise_route(1, declaration).matches(SourceRef {
+                    index: SourceIndex::Slot(j),
+                    value: candidate,
+                });
+                if choice.as_bool() != Some(false) {
+                    owners_by_declaration[j].push(Bool::and(&[guard.clone(), choice]));
+                }
             }
             assertions.push(guard.implies(own_group.occurrence.bits[index].not()));
             for (candidate, group) in &candidates {
                 assertions.push(
-                    Bool::and(&[guard.clone(), premises[0].eq(*candidate)])
-                        .implies(group.occurrence.bits[index].not()),
+                    Bool::and(&[
+                        guard.clone(),
+                        premise_route(0, &premises[0]).matches(*candidate),
+                    ])
+                    .implies(group.occurrence.bits[index].not()),
                 );
             }
             owners.push(OwnerRule {
@@ -530,11 +568,11 @@ pub(super) fn constraints(
             });
             openings.push(Opening {
                 guard,
-                source: Some(premises[0].clone()),
+                source: Some(premise_route(0, &premises[0])),
                 body,
                 term,
                 result: opened_formula,
-                result_source: Some(declaration.clone()),
+                result_source: Some(premise_route(1, declaration)),
                 binder: Finop::Exists,
             });
         }
@@ -544,12 +582,12 @@ pub(super) fn constraints(
         if traversal.formula_trees() {
             let mut symbolic_openings = Vec::new();
             for opening in openings.drain(..) {
-                let grounded = if let Some(source) = &opening.source {
+                let grounded = if let Some(source) = opening.source {
                     let mut possible = Vec::new();
                     for (candidate, group) in &premise_candidates {
                         let (binder, _, body) = expressions.binder(&group.root, opening.binder)?;
                         if binder.simplify().as_bool() != Some(false) {
-                            possible.push((source.eq(*candidate), group, body));
+                            possible.push((source.matches(*candidate), group, body));
                         }
                     }
                     assertions.push(
@@ -579,7 +617,7 @@ pub(super) fn constraints(
                     continue;
                 };
                 let result_group;
-                let output = if let Some(result) = &opening.result_source {
+                let output = if let Some(result) = opening.result_source {
                     result_group = traversal.routed_result(bounds.formula);
                     route_output(
                         traversal,
@@ -641,7 +679,7 @@ pub(super) fn constraints(
             let mut term = first.term.clone();
             let mut result = first.result.clone();
             for opening in &openings {
-                let mut route = |selected: &Group, source: Option<&Datatype>| {
+                let mut route = |selected: &Group, source: Option<Route<'_>>| {
                     if let Some(source) = source {
                         route_output(
                             traversal,
@@ -660,9 +698,9 @@ pub(super) fn constraints(
                         );
                     }
                 };
-                route(&selected, opening.source.as_ref());
+                route(&selected, opening.source);
                 if let Some(group) = &result_group {
-                    route(group, opening.result_source.as_ref());
+                    route(group, opening.result_source);
                 }
                 body = opening.guard.ite(&opening.body, &body);
                 term = opening.guard.ite(&opening.term, &term);
@@ -710,7 +748,7 @@ pub(super) fn constraints(
             .map(|(source, formula)| {
                 let available = Bool::and(&[
                     formula.occurrence.available.clone(),
-                    proofs.has_formula(source)?,
+                    proofs.has_formula(source.value)?,
                 ])
                 .simplify();
                 Ok((
@@ -727,6 +765,7 @@ pub(super) fn constraints(
             &formula_sizes,
             &domain_sizes,
             max_premises,
+            routing,
             &mut assertions,
         )?;
     }
@@ -741,14 +780,17 @@ pub(super) fn decode_judgment(
     value: &Datatype,
     term: &Datatype,
     ty: &Datatype,
+    selected: Option<SourceIndex>,
 ) -> Result<(ProofInput, BTreeSet<usize>), SearchError> {
     let query = decoder.query;
     let invalid = || SearchError::InvalidModel("invalid type judgment".into());
-    let registered = query
-        .judgments
-        .iter()
-        .find(|j| j.value == *value)
-        .ok_or_else(invalid)?;
+    let registered = match selected {
+        Some(SourceIndex::Judgment(index)) => query.judgments.get(index),
+        Some(_) => None,
+        None => query.judgments.iter().find(|j| j.value == *value),
+    }
+    .filter(|j| j.value == *value)
+    .ok_or_else(invalid)?;
     let term = query.expressions.surface(term).map_err(model_error)?;
     let ty = query.expressions.surface_type(ty).map_err(model_error)?;
     let actual = analyze_expression(query.context.types(), &term)
@@ -844,6 +886,7 @@ pub(super) fn replay(
 pub(super) fn decode_owners(
     query: &Query<'_>,
     slots: &[Datatype],
+    model: Option<&z3::Model>,
 ) -> Result<BTreeMap<usize, usize>, SearchError> {
     let invalid = || SearchError::InvalidModel("invalid declaration ownership".into());
     let mut owners = BTreeMap::new();
@@ -875,10 +918,20 @@ pub(super) fn decode_owners(
                         return Err(invalid());
                     }
                     if expected.is_some_and(|(owner, _)| position == owner) {
-                        let child_index = slots
-                            .iter()
-                            .position(|slot| slot == child)
-                            .ok_or_else(invalid)?;
+                        let child_index = if query.routing.is_some() {
+                            let model = model.ok_or_else(invalid)?;
+                            let Some(SourceIndex::Slot(child_index)) =
+                                query.selected_source(model, Some((index, position)), child)?
+                            else {
+                                return Err(invalid());
+                            };
+                            child_index
+                        } else {
+                            slots
+                                .iter()
+                                .position(|slot| slot == child)
+                                .ok_or_else(invalid)?
+                        };
                         let kind = query
                             .proofs
                             .inspect(child, &query.expressions)
@@ -928,11 +981,10 @@ pub(super) fn decode_declaration_use(
     value: &Datatype,
     output: PremiseUse,
     formula: Expr<()>,
+    selected: Option<SourceIndex>,
 ) -> Result<(ProofInput, BTreeSet<usize>), SearchError> {
     let slot = decoder
-        .slot_values
-        .iter()
-        .position(|slot| slot == value)
+        .slot_of(value, selected)
         .filter(|slot| decoder.owners.contains_key(slot))
         .ok_or_else(|| SearchError::InvalidModel("local declaration has no owner".into()))?;
     let identity = decoder.query.declaration_identity(slot, output);
@@ -945,20 +997,16 @@ pub(super) fn decode_declaration_use(
 
 pub(super) fn decode_owner(
     decoder: &mut Decoder<'_, '_>,
-    value: &Datatype,
+    owner: usize,
     rule: ProofRule,
     conclusion: &Datatype,
     children: &[Datatype],
+    sources: &[Option<SourceIndex>],
     remaining: usize,
 ) -> Result<(ProofInput, BTreeSet<usize>), SearchError> {
     let query = decoder.query;
     let codec = &query.expressions;
     let invalid = || SearchError::InvalidModel("invalid eigenvariable inference".into());
-    let owner = decoder
-        .slot_values
-        .iter()
-        .position(|slot| slot == value)
-        .ok_or_else(invalid)?;
     let (major, declaration, branch, operator) = match (rule, children) {
         (ProofRule::UniversalIntroduction, [declaration, branch]) => {
             (None, declaration, branch, Finop::Forall)
@@ -968,10 +1016,9 @@ pub(super) fn decode_owner(
         }
         _ => return Err(invalid()),
     };
+    let declaration_position = usize::from(major.is_some());
     let decl_slot = decoder
-        .slot_values
-        .iter()
-        .position(|slot| slot == declaration)
+        .slot_of(declaration, sources[declaration_position])
         .filter(|slot| decoder.owners.get(slot) == Some(&owner))
         .ok_or_else(invalid)?;
     let nonce_slot = if major.is_some() { owner } else { decl_slot };
@@ -1009,7 +1056,12 @@ pub(super) fn decode_owner(
         return Err(invalid());
     }
 
-    let (branch, mut dependencies) = decoder.decode_value(branch, remaining - 1)?;
+    let (branch, mut dependencies) = decoder.decode_routed(
+        branch,
+        remaining - 1,
+        PremiseUse::Formula,
+        sources[declaration_position + 1],
+    )?;
     let formula_identity = query.declaration_identity(decl_slot, PremiseUse::Formula);
     let judgment_identity = query.declaration_identity(decl_slot, PremiseUse::Judgment);
     let mut discharged_formulas = BTreeMap::new();
@@ -1028,7 +1080,7 @@ pub(super) fn decode_owner(
         );
     }
     let source = major
-        .map(|major| decoder.decode_value(major, remaining - 1))
+        .map(|major| decoder.decode_routed(major, remaining - 1, PremiseUse::Formula, sources[0]))
         .transpose()?;
     if let Some((_, major_dependencies)) = &source {
         if major_dependencies.contains(&formula_identity)

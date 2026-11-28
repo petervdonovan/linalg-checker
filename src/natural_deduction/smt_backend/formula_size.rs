@@ -1,4 +1,5 @@
 //! Redundant comparisons of the active prefixes of bounded formula groups.
+use super::routing::{self, Route, Routing, SourceRef};
 use crate::Finop;
 use crate::smt_dt::{
     Error, ExprDatatype, ProofDatatype, ProofRule,
@@ -51,28 +52,31 @@ pub(super) fn constrain(
     traversal: &Traversal<'_>,
     proofs: &ProofDatatype,
     slots: &[Datatype],
-    formulas: &[(&Datatype, Size)],
-    domains: &[(&Datatype, Size)],
+    formulas: &[(SourceRef<'_>, Size)],
+    domains: &[(SourceRef<'_>, Size)],
     max_premises: usize,
+    routing: Option<&Routing>,
     assertions: &mut Vec<Bool>,
 ) -> Result<(), Error> {
     let max_finop_arity = expressions.max_finop_arity().unwrap();
     let trees = traversal.formula_trees();
     // Each proof slot contributes its output group after the contextual sources.
     let outputs = &formulas[formulas.len() - slots.len()..];
-    for (slot, (_, result)) in slots.iter().zip(outputs) {
+    for (i, (slot, (_, result))) in slots.iter().zip(outputs).enumerate() {
         let cases = proofs.premise_cases(slot, max_premises)?;
         let Some((_, largest)) = cases.last() else {
             continue;
         };
         let inputs = largest
             .iter()
-            .map(|value| select(value, formulas))
+            .enumerate()
+            .map(|(p, value)| select(routing::route(routing, Some((i, p)), value), formulas))
             .collect::<Vec<_>>();
         let domain_inputs = largest
             .iter()
             .take(2)
-            .map(|value| select(value, domains))
+            .enumerate()
+            .map(|(p, value)| select(routing::route(routing, Some((i, p)), value), domains))
             .collect::<Vec<_>>();
         for (index, (shape, _)) in cases.iter().enumerate() {
             let premises = &inputs[..=index];
@@ -246,10 +250,10 @@ pub(super) fn constrain(
     Ok(())
 }
 
-fn select(value: &Datatype, sources: &[(&Datatype, Size)]) -> Size {
+fn select(route: Route<'_>, sources: &[(SourceRef<'_>, Size)]) -> Size {
     let selected = sources
         .iter()
-        .map(|(source, size)| Bool::and(&[value.eq(*source), size.available.clone()]))
+        .map(|(source, size)| Bool::and(&[route.matches(*source), size.available.clone()]))
         .collect::<Vec<_>>();
     let capacity = sources
         .iter()

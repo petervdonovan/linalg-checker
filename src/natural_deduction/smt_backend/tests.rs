@@ -1,3 +1,5 @@
+mod topological;
+
 use super::*;
 use crate::{Cmp, CmpChain, Monop};
 
@@ -3423,9 +3425,10 @@ fn eigenvariable_replay_rejects_roots_duplicate_owners_and_wrong_outputs() {
         )
         .unwrap();
     assert!(
-        quantifier::decode_owners(&query, &[owner.clone(), decl.clone(), owner.clone()]).is_err()
+        quantifier::decode_owners(&query, &[owner.clone(), decl.clone(), owner.clone()], None)
+            .is_err()
     );
-    assert!(quantifier::decode_owners(&query, &[decl.clone(), owner.clone()]).is_err());
+    assert!(quantifier::decode_owners(&query, &[decl.clone(), owner.clone()], None).is_err());
 
     let model_solver = Solver::new();
     assert_eq!(model_solver.check(), SatResult::Sat);
@@ -3895,71 +3898,98 @@ fn formula_tree_substitutes_a_compound_witness_at_each_occurrence() {
     assert_eq!(proof.assumptions.len(), 1);
 }
 
+fn layout_fixture(case: &str, tree: bool) -> (Vec<Expr<()>>, Expr<()>, SearchLimits) {
+    let p = atom("p");
+    let forall = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
+    let (facts, goal, n, formula) = match case {
+        "leaf" => (vec![forall], p, 1, 1),
+        "inferred_major" => (vec![implication(atom("q"), forall), atom("q")], p, 2, 2),
+        "inferred_major_short_budget" => (vec![implication(atom("q"), forall), atom("q")], p, 1, 2),
+        "leaf_witness_shared_body" => {
+            let not_x = Expr::new(RawExpr::Monop(Monop::Not, atom("x")));
+            let not_p = Expr::new(RawExpr::Monop(Monop::Not, p));
+            (
+                vec![typed_quantifier(
+                    Finop::Forall,
+                    "x",
+                    TypeExpr::Bool,
+                    and(vec![not_x.clone(), not_x]),
+                )],
+                and(vec![not_p.clone(), not_p]),
+                1,
+                if tree { 6 } else { 5 },
+            )
+        }
+        "repeated_compound_witness" => {
+            let (facts, goal) = repeated_witness_fixture();
+            (facts, goal, 1, if tree { 5 } else { 4 })
+        }
+        "shared_conjunct" => {
+            let premise = implication(p, atom("q"));
+            (
+                vec![premise.clone()],
+                and(vec![premise.clone(), premise]),
+                1,
+                if tree { 5 } else { 4 },
+            )
+        }
+        "independent_implications" => (
+            vec![],
+            and(vec![
+                implication(p.clone(), p),
+                implication(atom("q"), atom("q")),
+            ]),
+            3,
+            5,
+        ),
+        _ => unreachable!(),
+    };
+    (facts, goal, quantified_limits(n, formula))
+}
+
+fn measure_layout(
+    case: &str,
+    tree: bool,
+    layout: ProofLayout,
+) -> (usize, SatResult, String, f64, f64) {
+    let (facts, goal, limits) = layout_fixture(case, tree);
+    let c = context(&facts);
+    let start = std::time::Instant::now();
+    let query = Query::build_with_layouts(
+        &c,
+        &goal,
+        &SurfaceInterpreter,
+        limits,
+        "layout_benchmark",
+        true,
+        tree,
+        layout,
+    )
+    .unwrap();
+    let build_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let start = std::time::Instant::now();
+    let status = query.solver.check();
+    let solve_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let reason = if status == SatResult::Unknown {
+        query.solver.get_reason_unknown().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if status == SatResult::Sat {
+        query.decode(&query.solver.get_model().unwrap()).unwrap();
+    }
+    (
+        limits.expressions.unwrap().formula,
+        status,
+        reason,
+        build_ms,
+        solve_ms,
+    )
+}
+
 #[test]
 #[ignore = "paired unhinted formula layout timing"]
 fn compare_formula_layout_times() {
-    fn run(case: &str, tree: bool) {
-        let p = atom("p");
-        let forall = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
-        let (facts, goal, n, formula) = match case {
-            "leaf" => (vec![forall], p, 1, 1),
-            "inferred_major" => (vec![implication(atom("q"), forall), atom("q")], p, 2, 2),
-            "leaf_witness_shared_body" => {
-                let not_x = Expr::new(RawExpr::Monop(Monop::Not, atom("x")));
-                let not_p = Expr::new(RawExpr::Monop(Monop::Not, p));
-                (
-                    vec![typed_quantifier(
-                        Finop::Forall,
-                        "x",
-                        TypeExpr::Bool,
-                        and(vec![not_x.clone(), not_x]),
-                    )],
-                    and(vec![not_p.clone(), not_p]),
-                    1,
-                    if tree { 6 } else { 5 },
-                )
-            }
-            "repeated_compound_witness" => {
-                let (facts, goal) = repeated_witness_fixture();
-                (facts, goal, 1, if tree { 5 } else { 4 })
-            }
-            "shared_conjunct" => {
-                let premise = implication(p, atom("q"));
-                (
-                    vec![premise.clone()],
-                    and(vec![premise.clone(), premise]),
-                    1,
-                    if tree { 5 } else { 4 },
-                )
-            }
-            _ => unreachable!(),
-        };
-        let c = context(&facts);
-        let start = std::time::Instant::now();
-        let query = Query::build_with_formula_layout(
-            &c,
-            &goal,
-            &SurfaceInterpreter,
-            quantified_limits(n, formula),
-            "layout_benchmark",
-            true,
-            tree,
-        )
-        .unwrap();
-        let build_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let start = std::time::Instant::now();
-        let status = query.solver.check();
-        let solve_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let reason = query
-            .solver
-            .get_reason_unknown()
-            .filter(|_| status == SatResult::Unknown)
-            .unwrap_or_default();
-        if status == SatResult::Sat {
-            query.decode(&query.solver.get_model().unwrap()).unwrap();
-        }
-        println!("{case},{tree},{formula},{status:?},{reason},{build_ms:.2},{solve_ms:.2}");
-    }
     println!("case,tree,formula_slots,result,reason,build_ms,solve_ms");
     for case in [
         "leaf",
@@ -3969,7 +3999,13 @@ fn compare_formula_layout_times() {
         "shared_conjunct",
     ] {
         for tree in [false, true] {
-            std::thread::spawn(move || run(case, tree)).join().unwrap();
+            std::thread::spawn(move || {
+                let (formula, status, reason, build_ms, solve_ms) =
+                    measure_layout(case, tree, ProofLayout::Bfs);
+                println!("{case},{tree},{formula},{status:?},{reason},{build_ms:.2},{solve_ms:.2}");
+            })
+            .join()
+            .unwrap();
         }
     }
 }

@@ -1,19 +1,15 @@
-//! Standalone bounded conjunction and disjunction introduction/elimination,
-//! and implication introduction/elimination with exact
-//! assumption dependencies. The budget counts distinct
-//! reachable non-leaf proof values, numbered in canonical BFS order. Context facts
-//! stay leaves, and finding a proof never commits it to the context.
-//! Bounded propositional and typed quantifier proof search with exact
-//! assumption dependencies. Canonical BFS counts reachable inferences and
-//! local declarations. Contextual facts stay leaves, and finding a proof
-//! leaves recording to the caller.
+//! Bounded propositional and typed quantifier proof search with exact assumption
+//! dependencies. Inferences and local declarations occupy proof slots.
+//! Contextual facts stay leaves, and finding a proof leaves recording to the caller.
 use super::*;
 mod formula_size;
 mod quantifier;
+mod routing;
 use crate::smt_dt::{
     self, AssumptionRef, ExprDatatype, PremiseUse, ProofDatatype, ProofNode, ProofRule, at_most,
 };
 use crate::timing::Timings;
+use routing::{Position, ProofLayout, Route, Routing, SourceIndex, SourceRef};
 use std::{cell::Cell, fmt};
 use z3::{
     Params, SatResult, Solver,
@@ -22,7 +18,7 @@ use z3::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchLimits {
-    /// Maximum distinct reachable inferences and local declarations. Sharing counts once.
+    /// Maximum occupied inference and declaration slots. Shared references count once.
     pub max_rule_slots: usize,
     /// Maximum premises at an inference; list cells do not consume slots.
     pub max_premises: usize,
@@ -133,6 +129,19 @@ struct Leaf {
     premise: Option<Premise>,
     dependencies: BTreeSet<usize>,
 }
+
+fn source_value<'a>(
+    index: SourceIndex,
+    slots: &'a [Datatype],
+    leaves: &'a [Leaf],
+    judgments: &'a [quantifier::Judgment],
+) -> &'a Datatype {
+    match index {
+        SourceIndex::Slot(i) => &slots[i],
+        SourceIndex::Leaf(i) => &leaves[i].value,
+        SourceIndex::Judgment(i) => &judgments[i].value,
+    }
+}
 struct Query<'a> {
     context: &'a ProofContext,
     checked: CheckedFormula,
@@ -151,6 +160,7 @@ struct Query<'a> {
     judgments: Vec<quantifier::Judgment>,
     quantified_rules: quantifier::RuleSet,
     declaration_start: usize,
+    routing: Option<Routing>,
 }
 impl<'a> Query<'a> {
     fn new(
@@ -212,6 +222,29 @@ impl<'a> Query<'a> {
         namespace: &str,
         size_constraints: bool,
         formula_trees: bool,
+    ) -> Result<Self, SearchError> {
+        Self::build_with_layouts(
+            context,
+            conclusion,
+            interpreter,
+            limits,
+            namespace,
+            size_constraints,
+            formula_trees,
+            ProofLayout::Bfs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_layouts(
+        context: &'a ProofContext,
+        conclusion: &Expr<()>,
+        interpreter: &impl FormulaInterpreter,
+        limits: SearchLimits,
+        namespace: &str,
+        size_constraints: bool,
+        formula_trees: bool,
+        proof_layout: ProofLayout,
     ) -> Result<Self, SearchError> {
         if limits.timeout_ms == Some(0) {
             return Err(SearchError::InvalidOptions(
@@ -345,10 +378,19 @@ impl<'a> Query<'a> {
         let slots = (0..limits.max_rule_slots)
             .map(|i| proofs.constant(format!("{namespace}.slot_{i}")))
             .collect::<Vec<_>>();
+        let routing = match proof_layout {
+            ProofLayout::Bfs => None,
+            ProofLayout::Topological { .. } => Some(Routing::new(
+                slots.len(),
+                limits.max_premises,
+                leaves.len(),
+                judgments.len(),
+            )),
+        };
         let declaration_start = assumption_formulas.len();
         let quantified_rules;
         let quantifier_applications;
-        let leaf_values;
+        let allowed;
         if let Some(bounds) = limits.expressions {
             expressions.register_nonces(slots.len());
             let nonces = slots
@@ -385,6 +427,7 @@ impl<'a> Query<'a> {
                 limits.max_premises,
                 ambient.len(),
                 size_constraints,
+                routing.as_ref(),
             )?;
             if rules.assumptions.len() > declaration_start {
                 for slot in &slots {
@@ -396,23 +439,31 @@ impl<'a> Query<'a> {
             }
             quantified_rules = rules;
             quantifier_applications = applications;
-            leaf_values = allowed_leaves;
+            allowed = allowed_leaves;
             solver.assert(proofs.has_formula(&root)?);
         } else {
             quantified_rules = quantifier::RuleSet::default();
             quantifier_applications = Vec::new();
-            leaf_values = leaves.iter().map(|l| l.value.clone()).collect::<Vec<_>>();
+            allowed = (0..leaves.len()).map(SourceIndex::Leaf).collect::<Vec<_>>();
         }
         // Assert the ground target first. Besides constraining search immediately,
         // this lets Z3's benchmark printer declare the expression datatypes before
         // the proof datatypes that refer to them.
         solver.assert(target.eq(proofs.conclusion(&root)?));
-        solver.assert(proofs.bounded_structure(
-            &root,
-            &slots,
-            &leaf_values,
-            limits.max_premises,
-        )?);
+        let value = |index| source_value(index, &slots, &leaves, &judgments);
+        let structure = match (&routing, proof_layout) {
+            (Some(routing), ProofLayout::Topological { distinct }) => {
+                routing.constraints(&proofs, &root, &slots, &allowed, value, distinct)?
+            }
+            _ => {
+                let leaf_values = allowed
+                    .iter()
+                    .map(|&index| value(index).clone())
+                    .collect::<Vec<_>>();
+                proofs.bounded_structure(&root, &slots, &leaf_values, limits.max_premises)?
+            }
+        };
+        solver.assert(structure);
         solver.assert(proofs.rule_constraints_with(
             &expressions,
             &slots,
@@ -450,6 +501,7 @@ impl<'a> Query<'a> {
             judgments,
             quantified_rules,
             declaration_start,
+            routing,
         };
         query.solver.assert(query.dependency_constraints()?);
         Ok(query)
@@ -463,67 +515,100 @@ impl<'a> Query<'a> {
             || (assumption - self.declaration_start).is_multiple_of(2)
     }
 
-    fn dependency(&self, value: &Datatype, assumption: usize) -> Result<Bool, SearchError> {
-        self.output_dependency(value, assumption, PremiseUse::Formula)
+    fn route<'q>(&'q self, position: Position, value: &'q Datatype) -> Route<'q> {
+        routing::route(self.routing.as_ref(), position, value)
+    }
+
+    fn selected_source(
+        &self,
+        model: &z3::Model,
+        position: Position,
+        value: &Datatype,
+    ) -> Result<Option<SourceIndex>, SearchError> {
+        let Some(routing) = &self.routing else {
+            return Ok(None);
+        };
+        let index = routing.selected(model, position)?;
+        let chosen = source_value(index, &self.slots, &self.leaves, &self.judgments);
+        if model.eval(chosen, true).as_ref() != Some(value) {
+            return Err(SearchError::InvalidModel(
+                "premise value differs from selected source".into(),
+            ));
+        }
+        Ok(Some(index))
+    }
+
+    fn dependency(&self, route: Route<'_>, assumption: usize) -> Result<Bool, SearchError> {
+        self.output_dependency(route, assumption, PremiseUse::Formula)
     }
 
     fn output_dependency(
         &self,
-        value: &Datatype,
+        route: Route<'_>,
         assumption: usize,
         output: PremiseUse,
     ) -> Result<Bool, SearchError> {
+        let mut choices = Vec::new();
         if assumption >= self.declaration_start {
-            let slot = &self.slots[(assumption - self.declaration_start) / 2];
-            let mut choices = Vec::new();
-            if self.formula_assumption(assumption) && output == PremiseUse::Formula {
-                choices.push(Bool::and(&[
-                    value.eq(slot),
-                    self.proofs.is_case_declaration(slot)?,
-                ]));
-            }
-            if !self.formula_assumption(assumption) && output == PremiseUse::Judgment {
-                choices.push(Bool::and(&[
-                    value.eq(slot),
-                    Bool::or(&[
-                        self.proofs.is_variable_declaration(slot)?,
-                        self.proofs.is_case_declaration(slot)?,
-                    ]),
-                ]));
-            }
-            if output == PremiseUse::Formula {
-                for (slot, bits) in self.slots.iter().zip(&self.dependencies) {
+            let i = (assumption - self.declaration_start) / 2;
+            let slot = &self.slots[i];
+            let index = SourceIndex::Slot(i);
+            if route.can_select(index) {
+                let selected = route.matches(SourceRef { index, value: slot });
+                if self.formula_assumption(assumption) && output == PremiseUse::Formula {
                     choices.push(Bool::and(&[
-                        value.eq(slot),
+                        selected.clone(),
+                        self.proofs.is_case_declaration(slot)?,
+                    ]));
+                }
+                if !self.formula_assumption(assumption) && output == PremiseUse::Judgment {
+                    choices.push(Bool::and(&[
+                        selected,
+                        Bool::or(&[
+                            self.proofs.is_variable_declaration(slot)?,
+                            self.proofs.is_case_declaration(slot)?,
+                        ]),
+                    ]));
+                }
+            }
+        } else if output == PremiseUse::Judgment {
+            choices.extend(
+                self.judgments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, judgment)| judgment.dependencies.contains(&assumption))
+                    .map(|(i, judgment)| {
+                        route.matches(SourceRef {
+                            index: SourceIndex::Judgment(i),
+                            value: &judgment.value,
+                        })
+                    }),
+            );
+        } else if output == PremiseUse::Formula {
+            choices.extend(
+                self.leaves
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, leaf)| leaf.dependencies.contains(&assumption))
+                    .map(|(i, leaf)| {
+                        route.matches(SourceRef {
+                            index: SourceIndex::Leaf(i),
+                            value: &leaf.value,
+                        })
+                    }),
+            );
+        }
+        if output == PremiseUse::Formula {
+            for (i, (slot, bits)) in self.slots.iter().zip(&self.dependencies).enumerate() {
+                let index = SourceIndex::Slot(i);
+                if route.can_select(index) {
+                    choices.push(Bool::and(&[
+                        route.matches(SourceRef { index, value: slot }),
                         self.proofs.is_inference(slot)?,
                         bits[assumption].clone(),
                     ]));
                 }
             }
-            return Ok(Bool::or(&choices));
-        }
-        if output == PremiseUse::Judgment {
-            return Ok(Bool::or(
-                &self
-                    .judgments
-                    .iter()
-                    .filter(|j| j.dependencies.contains(&assumption))
-                    .map(|j| value.eq(&j.value))
-                    .collect::<Vec<_>>(),
-            ));
-        }
-        let mut choices = self
-            .leaves
-            .iter()
-            .filter(|l| l.dependencies.contains(&assumption))
-            .map(|l| value.eq(&l.value))
-            .collect::<Vec<_>>();
-        for (slot, bits) in self.slots.iter().zip(&self.dependencies) {
-            choices.push(Bool::and(&[
-                value.eq(slot),
-                self.proofs.is_inference(slot)?,
-                bits[assumption].clone(),
-            ]));
         }
         Ok(Bool::or(&choices))
     }
@@ -539,6 +624,7 @@ impl<'a> Query<'a> {
                 constraints.push(no_dependencies.implies(bit.not()));
             }
             for (shape, premises) in self.proofs.premise_cases(slot, self.limits.max_premises)? {
+                let route = |position| self.route(Some((i, position)), &premises[position]);
                 let mut union_rules =
                     vec![
                         self.proofs
@@ -556,7 +642,8 @@ impl<'a> Query<'a> {
                 for a in 0..self.assumption_formulas.len() {
                     let child_bits = premises
                         .iter()
-                        .map(|p| self.dependency(p, a))
+                        .enumerate()
+                        .map(|(position, _)| self.dependency(route(position), a))
                         .collect::<Result<Vec<_>, _>>()?;
                     constraints.push(
                         union_case.implies(self.dependencies[i][a].eq(Bool::or(&child_bits))),
@@ -566,7 +653,7 @@ impl<'a> Query<'a> {
                     {
                         let bits = Bool::or(&[
                             child_bits[0].clone(),
-                            self.output_dependency(&premises[1], a, PremiseUse::Judgment)?,
+                            self.output_dependency(route(1), a, PremiseUse::Judgment)?,
                         ]);
                         constraints.push(quantified.implies(self.dependencies[i][a].eq(bits)));
                     }
@@ -585,10 +672,12 @@ impl<'a> Query<'a> {
                         .expressions
                         .finop_choices(&self.proofs.conclusion(&premises[0])?, Finop::Or)?;
                     for (a, formula) in self.assumption_formulas.iter().enumerate() {
-                        let mut bits = vec![self.dependency(&premises[0], a)?];
-                        for (premise, (_, operand)) in premises[1..].iter().zip(&operands) {
+                        let mut bits = vec![self.dependency(route(0), a)?];
+                        for (position, (_, operand)) in
+                            operands.iter().take(premises.len() - 1).enumerate()
+                        {
                             bits.push(Bool::and(&[
-                                self.dependency(premise, a)?,
+                                self.dependency(route(position + 1), a)?,
                                 if self.formula_assumption(a) {
                                     formula.eq(operand).not()
                                 } else {
@@ -610,9 +699,10 @@ impl<'a> Query<'a> {
                         ]),
                     ]);
                     for a in 0..self.assumption_formulas.len() {
-                        constraints.push(copy_case.implies(
-                            self.dependencies[i][a].eq(self.dependency(&premises[0], a)?),
-                        ));
+                        constraints
+                            .push(copy_case.implies(
+                                self.dependencies[i][a].eq(self.dependency(route(0), a)?),
+                            ));
                     }
                     let implication_case = Bool::and(&[
                         shape,
@@ -627,7 +717,7 @@ impl<'a> Query<'a> {
                         .antecedent(&self.proofs.conclusion(slot)?)?;
                     for (a, formula) in self.assumption_formulas.iter().enumerate() {
                         let bit = Bool::and(&[
-                            self.dependency(&premises[0], a)?,
+                            self.dependency(route(0), a)?,
                             if self.formula_assumption(a) {
                                 formula.eq(&antecedent).not()
                             } else {
@@ -645,16 +735,30 @@ impl<'a> Query<'a> {
                     let case_identity = if a >= self.declaration_start
                         && (owner.major.is_some() || !self.formula_assumption(a))
                     {
-                        owner
-                            .declaration
-                            .eq(&self.slots[(a - self.declaration_start) / 2])
+                        let declaration = (a - self.declaration_start) / 2;
+                        self.route(
+                            Some((i, usize::from(owner.major.is_some()))),
+                            &owner.declaration,
+                        )
+                        .matches(SourceRef {
+                            index: SourceIndex::Slot(declaration),
+                            value: &self.slots[declaration],
+                        })
                     } else {
                         Bool::from_bool(false)
                     };
-                    let from_branch =
-                        Bool::and(&[self.dependency(&owner.branch, a)?, case_identity.not()]);
+                    let from_branch = Bool::and(&[
+                        self.dependency(
+                            self.route(
+                                Some((i, 1 + usize::from(owner.major.is_some()))),
+                                &owner.branch,
+                            ),
+                            a,
+                        )?,
+                        case_identity.not(),
+                    ]);
                     let retained = if let Some(major) = &owner.major {
-                        let from_major = self.dependency(major, a)?;
+                        let from_major = self.dependency(self.route(Some((i, 0)), major), a)?;
                         constraints.push(
                             Bool::and(&[owner.guard.clone(), case_identity])
                                 .implies(from_major.not()),
@@ -679,7 +783,7 @@ impl<'a> Query<'a> {
             }
         }
         for (a, bit) in self.root_dependencies.iter().enumerate() {
-            constraints.push(bit.eq(self.dependency(&self.root, a)?));
+            constraints.push(bit.eq(self.dependency(self.route(None, &self.root), a)?));
             if a >= self.ambient.len() {
                 constraints.push(bit.not());
             }
@@ -715,7 +819,13 @@ impl<'a> Query<'a> {
                 "root conclusion differs from requested formula".into(),
             ));
         }
-        let (input, dependencies) = decoder.decode_value(&root, self.limits.max_rule_slots)?;
+        let source = self.selected_source(model, None, &root)?;
+        let (input, dependencies) = decoder.decode_routed(
+            &root,
+            self.limits.max_rule_slots,
+            PremiseUse::Formula,
+            source,
+        )?;
         let model_dependencies = decoder.read_bits(&self.root_dependencies)?;
         if dependencies != model_dependencies
             || dependencies.iter().any(|a| *a >= self.ambient.len())
@@ -785,7 +895,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
             })
             .collect::<Result<_, _>>()?;
         let owners = if query.expressions.is_scoped() {
-            quantifier::decode_owners(query, &slot_values)?
+            quantifier::decode_owners(query, &slot_values, Some(model))?
         } else {
             BTreeMap::new()
         };
@@ -830,6 +940,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
                 .or_insert_with(|| AssumptionId(super::context::fresh()))
         }
     }
+    #[cfg(test)]
     fn decode_value(
         &mut self,
         value: &Datatype,
@@ -838,11 +949,30 @@ impl<'a, 'c> Decoder<'a, 'c> {
         self.decode_used(value, remaining, PremiseUse::Formula)
     }
 
+    #[cfg(test)]
     fn decode_used(
         &mut self,
         value: &Datatype,
         remaining: usize,
         output: PremiseUse,
+    ) -> Result<(ProofInput, BTreeSet<usize>), SearchError> {
+        self.decode_routed(value, remaining, output, None)
+    }
+
+    fn slot_of(&self, value: &Datatype, source: Option<SourceIndex>) -> Option<usize> {
+        match source {
+            Some(SourceIndex::Slot(index)) => Some(index),
+            Some(_) => None,
+            None => self.slot_values.iter().position(|slot| slot == value),
+        }
+    }
+
+    fn decode_routed(
+        &mut self,
+        value: &Datatype,
+        remaining: usize,
+        output: PremiseUse,
+        selected: Option<SourceIndex>,
     ) -> Result<(ProofInput, BTreeSet<usize>), SearchError> {
         if self.query.expressions.is_scoped() {
             let allowed = match output {
@@ -861,11 +991,11 @@ impl<'a, 'c> Decoder<'a, 'c> {
             .map_err(model_error)?;
         let (formula, source) = match node {
             ProofNode::Judgment { term, ty } => {
-                return quantifier::decode_judgment(self, value, &term, &ty);
+                return quantifier::decode_judgment(self, value, &term, &ty, selected);
             }
             ProofNode::VariableDeclaration { term, ty } => {
                 let formula = quantifier::judgment_formula(&self.query.expressions, &term, &ty)?;
-                return quantifier::decode_declaration_use(self, value, output, formula);
+                return quantifier::decode_declaration_use(self, value, output, formula, selected);
             }
             ProofNode::CaseDeclaration {
                 conclusion,
@@ -880,7 +1010,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
                         .surface(&conclusion)
                         .map_err(model_error)?
                 };
-                return quantifier::decode_declaration_use(self, value, output, formula);
+                return quantifier::decode_declaration_use(self, value, output, formula, selected);
             }
             ProofNode::Unused => return Err(SearchError::InvalidModel("unused proof node".into())),
             ProofNode::Assumption { conclusion, source } => {
@@ -916,23 +1046,41 @@ impl<'a, 'c> Decoder<'a, 'c> {
                     .iter()
                     .map(|(_, value)| value.clone())
                     .collect::<Vec<_>>();
+                let slot = self.slot_of(value, selected);
+                let missing_slot =
+                    || SearchError::InvalidModel("inference has no active slot".into());
+                let sources = if self.query.routing.is_some() {
+                    let parent = slot.ok_or_else(missing_slot)?;
+                    children
+                        .iter()
+                        .enumerate()
+                        .map(|(position, child)| {
+                            self.query
+                                .selected_source(self.model, Some((parent, position)), child)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    vec![None; children.len()]
+                };
                 if matches!(
                     rule,
                     ProofRule::UniversalIntroduction | ProofRule::ExistentialElimination
                 ) {
                     return quantifier::decode_owner(
                         self,
-                        value,
+                        slot.ok_or_else(missing_slot)?,
                         rule,
                         &conclusion,
                         &children,
+                        &sources,
                         remaining,
                     );
                 }
                 let mut inputs = Vec::new();
                 let mut child_sets = Vec::new();
-                for (use_as, child) in edges {
-                    let (input, set) = self.decode_used(&child, remaining - 1, use_as)?;
+                for ((use_as, child), selected) in edges.into_iter().zip(sources) {
+                    let (input, set) =
+                        self.decode_routed(&child, remaining - 1, use_as, selected)?;
                     inputs.push(input);
                     child_sets.push(set);
                 }
@@ -1166,13 +1314,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
                         }
                     }
                 };
-                let slot = self
-                    .slot_values
-                    .iter()
-                    .position(|v| v == value)
-                    .ok_or_else(|| {
-                        SearchError::InvalidModel("inference has no active slot".into())
-                    })?;
+                let slot = slot.ok_or_else(missing_slot)?;
                 if self.read_bits(&self.query.dependencies[slot])? != dependencies {
                     return Err(SearchError::InvalidModel(
                         "inference dependency mismatch".into(),
@@ -1181,12 +1323,14 @@ impl<'a, 'c> Decoder<'a, 'c> {
                 return Ok((ProofInput::local(meaning, proof), dependencies));
             }
         };
-        let leaf = self
-            .query
-            .leaves
-            .iter()
-            .find(|l| l.source == source)
-            .ok_or_else(|| SearchError::InvalidModel("unknown leaf source".into()))?;
+        let leaves = &self.query.leaves;
+        let leaf = match selected {
+            Some(SourceIndex::Leaf(index)) => leaves.get(index),
+            Some(_) => None,
+            None => leaves.iter().find(|leaf| leaf.source == source),
+        }
+        .filter(|leaf| leaf.source == source)
+        .ok_or_else(|| SearchError::InvalidModel("unknown leaf source".into()))?;
         if self.evaluate(&leaf.value)? != *value {
             return Err(SearchError::InvalidModel(
                 "leaf formula differs from registered source".into(),
