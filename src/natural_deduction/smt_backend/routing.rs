@@ -98,7 +98,7 @@ impl Routing {
         Self { root, premises }
     }
 
-    fn picks(&self, position: Position) -> &Picks {
+    pub(super) fn picks(&self, position: Position) -> &Picks {
         match position {
             Some((parent, position)) => &self.premises[parent][position],
             None => &self.root,

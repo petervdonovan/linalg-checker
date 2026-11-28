@@ -3,16 +3,16 @@ mod topological;
 use super::*;
 use crate::{Cmp, CmpChain, Monop};
 
-fn atom(name: &str) -> Expr<()> {
+pub(super) fn atom(name: &str) -> Expr<()> {
     Expr::new(RawExpr::Variable(Variable::new(name)))
 }
 fn or(xs: Vec<Expr<()>>) -> Expr<()> {
     Expr::new(RawExpr::Finop(Finop::Or, xs))
 }
-fn and(xs: Vec<Expr<()>>) -> Expr<()> {
+pub(super) fn and(xs: Vec<Expr<()>>) -> Expr<()> {
     Expr::new(RawExpr::Finop(Finop::And, xs))
 }
-fn context(facts: &[Expr<()>]) -> ProofContext {
+pub(super) fn context(facts: &[Expr<()>]) -> ProofContext {
     let mut c = ProofContext::default();
     for name in ["p", "q", "r", "s"] {
         c.declare_parameter(Variable::new(name), TypeExpr::Bool);
@@ -69,7 +69,7 @@ fn replay_input(c: &ProofContext, input: &ProofInput) -> (Expr<()>, BTreeSet<Ass
         }
     }
 }
-fn replay(
+pub(super) fn replay(
     c: &ProofContext,
     proof: &NaturalDeductionProof,
     conclusion: &Expr<()>,
@@ -3079,7 +3079,7 @@ fn typed_quantifier(op: Finop, name: &str, ty: TypeExpr<()>, body: Expr<()>) -> 
     Expr::new(RawExpr::Finop(op, vec![domain, body]))
 }
 
-fn quantified_limits(proof: usize, formula: usize) -> SearchLimits {
+pub(super) fn quantified_limits(proof: usize, formula: usize) -> SearchLimits {
     SearchLimits {
         expressions: Some(ExpressionLimits {
             formula,

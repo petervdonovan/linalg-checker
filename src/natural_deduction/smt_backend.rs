@@ -3,6 +3,7 @@
 //! Contextual facts stay leaves, and finding a proof leaves recording to the caller.
 use super::*;
 mod formula_size;
+pub(crate) mod implication_sat;
 mod quantifier;
 mod routing;
 use crate::smt_dt::{
@@ -128,6 +129,25 @@ struct Leaf {
     source: Source,
     premise: Option<Premise>,
     dependencies: BTreeSet<usize>,
+}
+
+fn context_sources(context: &ProofContext) -> impl Iterator<Item = (Premise, &Derivation)> {
+    context.facts().iter().flat_map(|fact| {
+        fact.derivations().map(move |derivation| {
+            let premise = Premise {
+                fact: fact.id(),
+                derivation: derivation.id,
+                assumption: match derivation.proof {
+                    NaturalDeductionProof::Assumption { assumption } => Some(assumption),
+                    _ => None,
+                },
+                expression: fact.formula().written().clone(),
+                alternative: None,
+                conjunct: 0,
+            };
+            (premise, derivation)
+        })
+    })
 }
 
 fn source_value<'a>(
@@ -296,43 +316,30 @@ impl<'a> Query<'a> {
             assumption_formulas.push(expressions.encode_checked(&formula)?);
         }
         let mut leaves = Vec::new();
-        for fact in context.facts() {
-            for derivation in fact.derivations() {
-                let premise = Premise {
-                    fact: fact.id(),
-                    derivation: derivation.id,
-                    assumption: match derivation.proof {
-                        NaturalDeductionProof::Assumption { assumption } => Some(assumption),
-                        _ => None,
-                    },
-                    expression: fact.formula().written().clone(),
-                    alternative: None,
-                    conjunct: 0,
-                };
-                let meaning = context
-                    .analyzed_view(&premise)
-                    .expect("checked contextual source");
-                let formula = expressions.encode_checked(&meaning)?;
-                let source = if let Some(id) = premise.assumption {
-                    Source::Assumption(AssumptionRef::Ambient(indices[&id] as u64))
-                } else {
-                    Source::Established(leaves.len() as u64)
-                };
-                let value = match source {
-                    Source::Assumption(a) => proofs.assumption(&formula, a, &expressions)?,
-                    Source::Established(i) => proofs.established(&formula, i, &expressions)?,
-                };
-                leaves.push(Leaf {
-                    value,
-                    source,
-                    premise: Some(premise),
-                    dependencies: derivation
-                        .assumptions
-                        .iter()
-                        .map(|id| indices[id])
-                        .collect(),
-                });
-            }
+        for (premise, derivation) in context_sources(context) {
+            let meaning = context
+                .analyzed_view(&premise)
+                .expect("checked contextual source");
+            let formula = expressions.encode_checked(&meaning)?;
+            let source = if let Some(id) = premise.assumption {
+                Source::Assumption(AssumptionRef::Ambient(indices[&id] as u64))
+            } else {
+                Source::Established(leaves.len() as u64)
+            };
+            let value = match source {
+                Source::Assumption(a) => proofs.assumption(&formula, a, &expressions)?,
+                Source::Established(i) => proofs.established(&formula, i, &expressions)?,
+            };
+            leaves.push(Leaf {
+                value,
+                source,
+                premise: Some(premise),
+                dependencies: derivation
+                    .assumptions
+                    .iter()
+                    .map(|id| indices[id])
+                    .collect(),
+            });
         }
         for i in 0..temporary_count {
             let formula = expressions.constant(format!("{namespace}.temporary_formula_{i}"));
@@ -843,36 +850,48 @@ impl<'a> Query<'a> {
                 "root dependency bound exceeded".into(),
             ));
         }
-        let mut proof = match input {
-            ProofInput::Context(premise) => NaturalDeductionProof::Reuse {
-                premise: ProofInput::Context(premise),
-                kind: ReuseKind::Resolved,
-            },
-            ProofInput::Local { proof, .. } => *proof,
-        };
-        if let NaturalDeductionProof::Reuse {
-            premise: ProofInput::Context(p),
-            kind,
-        } = &mut proof
-        {
-            *kind = if p.expression == *self.checked.written() {
-                ReuseKind::Literal
-            } else {
-                ReuseKind::Resolved
-            };
-        }
-        let mut derivation = super::proof::derived(self.context, proof);
-        derivation.assumptions = model_dependencies
-            .iter()
-            .map(|a| self.ambient[*a])
-            .collect();
-        derivation
-            .required_variables
-            .extend(decoder.judgment_variables);
-        self.context
-            .refresh_scopes(&mut derivation, self.checked.free_variables());
-        Ok(derivation)
+        Ok(finish_derivation(
+            self.context,
+            &self.checked,
+            input,
+            &self.ambient,
+            &model_dependencies,
+            decoder.judgment_variables,
+        ))
     }
+}
+
+fn finish_derivation(
+    context: &ProofContext,
+    checked: &CheckedFormula,
+    input: ProofInput,
+    ambient: &[AssumptionId],
+    dependencies: &BTreeSet<usize>,
+    judgment_variables: BTreeSet<Variable>,
+) -> Derivation {
+    let mut proof = match input {
+        ProofInput::Context(premise) => NaturalDeductionProof::Reuse {
+            premise: ProofInput::Context(premise),
+            kind: ReuseKind::Resolved,
+        },
+        ProofInput::Local { proof, .. } => *proof,
+    };
+    if let NaturalDeductionProof::Reuse {
+        premise: ProofInput::Context(p),
+        kind,
+    } = &mut proof
+    {
+        *kind = if p.expression == *checked.written() {
+            ReuseKind::Literal
+        } else {
+            ReuseKind::Resolved
+        };
+    }
+    let mut derivation = super::proof::derived(context, proof);
+    derivation.assumptions = dependencies.iter().map(|a| ambient[*a]).collect();
+    derivation.required_variables.extend(judgment_variables);
+    context.refresh_scopes(&mut derivation, checked.free_variables());
+    derivation
 }
 
 struct Decoder<'a, 'c> {
