@@ -3,7 +3,7 @@
 //! Contextual facts stay leaves, and finding a proof leaves recording to the caller.
 use super::*;
 mod formula_size;
-pub(crate) mod implication_sat;
+pub(crate) mod propositional_sat;
 mod quantifier;
 mod routing;
 use crate::smt_dt::{
@@ -34,7 +34,8 @@ pub struct SearchLimits {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpressionLimits {
-    /// Non-leaf formula occurrences, including list cells.
+    /// Non-leaf formula occurrences. QF_DT includes list cells; propositional SAT
+    /// counts one occurrence per connective, with direct operands.
     pub formula: usize,
     /// Distinct non-leaf values in a judgment's term.
     pub term: usize,

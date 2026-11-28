@@ -1,0 +1,650 @@
+//! Experimental Boolean-only proof search for bounded propositional formulas.
+use super::*;
+mod tree;
+use ProofRule::{
+    AndElimination, AndIntroduction, ImplicationElimination, ImplicationIntroduction,
+    OrElimination, OrIntroduction,
+};
+use tree::{Connective, Tree, operands};
+const RULES: [ProofRule; 6] = [
+    ImplicationIntroduction,
+    ImplicationElimination,
+    AndIntroduction,
+    AndElimination,
+    OrIntroduction,
+    OrElimination,
+];
+
+fn choose(solver: &Solver, present: &Bool, alternatives: &[Bool]) {
+    solver.assert(present.eq(Bool::or(alternatives)));
+    solver.assert(at_most(alternatives, 1));
+}
+fn truth(model: &z3::Model, bit: &Bool) -> bool {
+    model
+        .eval(bit, true)
+        .and_then(|b| b.as_bool())
+        .expect("Boolean model completion")
+}
+fn invalid(reason: &str) -> SearchError {
+    SearchError::InvalidModel(reason.into())
+}
+
+struct Input {
+    formula: Option<Tree>, // None for an oversized concrete source
+    premise: Option<Premise>,
+    dependencies: BTreeSet<usize>,
+}
+
+fn premise_width(limits: SearchLimits) -> usize {
+    limits
+        .max_premises
+        .min(limits.max_finop_arity.saturating_add(1).max(2))
+}
+
+struct Slot {
+    active: Bool,
+    rules: Vec<(ProofRule, Bool)>,
+    output: Tree,
+    dependencies: Vec<Bool>,
+}
+
+struct SatQuery<'a> {
+    context: &'a ProofContext,
+    checked: CheckedFormula,
+    limits: SearchLimits,
+    solver: Solver,
+    atoms: Vec<Variable>,
+    slots: Vec<Slot>,
+    routing: Routing,
+    inputs: Vec<Input>,
+    ambient: Vec<AssumptionId>,
+    assumptions: Vec<Option<Tree>>,
+    root_dependencies: Vec<Bool>,
+}
+
+impl<'a> SatQuery<'a> {
+    fn build(
+        context: &'a ProofContext,
+        goal: &Expr<()>,
+        interpreter: &impl FormulaInterpreter,
+        limits: SearchLimits,
+    ) -> Result<Self, SearchError> {
+        let cap = limits
+            .expressions
+            .ok_or(SearchError::InvalidOptions(
+                "propositional SAT requires an expression bound",
+            ))?
+            .formula;
+        if limits.timeout_ms == Some(0) {
+            return Err(SearchError::InvalidOptions("timeout must be positive"));
+        }
+        let solver = z3::Tactic::new("sat").solver();
+        if let Some(ms) = limits.timeout_ms {
+            let mut params = Params::new();
+            params.set_u32("timeout", ms);
+            solver.set_params(&params);
+        }
+        let checked = interpreter
+            .check(context, goal)
+            .map_err(SearchError::InvalidConclusion)?;
+        let mut atoms: Vec<_> = context
+            .types
+            .types
+            .iter()
+            .filter(|(_, ty)| **ty == TypeExpr::Bool)
+            .map(|(v, _)| v.clone())
+            .collect();
+        atoms.sort();
+        let ground = |e: &Expr<()>| Tree::ground(e, &atoms, cap, limits.max_finop_arity);
+        let target = ground(&checked.meaning())?;
+        let ambient: Vec<_> = context.assumptions.keys().copied().collect();
+        let mut assumptions = Vec::new();
+        for id in &ambient {
+            assumptions.push(ground(&context.assumptions[id].formula.meaning())?);
+        }
+        let mut inputs = Vec::new();
+        for (premise, derivation) in context_sources(context) {
+            let meaning = context
+                .analyzed_view(&premise)
+                .expect("checked contextual source");
+            inputs.push(Input {
+                formula: ground(&meaning.with_default_metadata())?,
+                dependencies: derivation
+                    .assumptions
+                    .iter()
+                    .map(|id| ambient.binary_search(id).unwrap())
+                    .collect(),
+                premise: Some(premise),
+            });
+        }
+        let target = target.ok_or(SearchError::NoProofWithinBounds(limits))?;
+        let n = limits.max_rule_slots;
+        let width = premise_width(limits);
+        let temporaries = n
+            .checked_mul(limits.max_finop_arity.min(width.saturating_sub(1)).max(1))
+            .ok_or(SearchError::InvalidOptions(
+                "temporary assumption capacity overflow",
+            ))?;
+        let leaf_count =
+            inputs
+                .len()
+                .checked_add(temporaries)
+                .ok_or(SearchError::InvalidOptions(
+                    "temporary assumption capacity overflow",
+                ))?;
+        let routing = Routing::new(n, width, leaf_count, 0);
+        for _ in 0..temporaries {
+            let source = SourceIndex::Leaf(inputs.len());
+            let mut uses = vec![routing.picks(None)[&source].clone()];
+            for i in 0..n {
+                for p in 0..width {
+                    uses.push(routing.picks(Some((i, p)))[&source].clone());
+                }
+            }
+            let (formula, _) = Tree::symbolic(
+                &solver,
+                &Bool::or(&uses),
+                atoms.len(),
+                cap,
+                limits.max_finop_arity,
+            );
+            inputs.push(Input {
+                formula: Some(formula.clone()),
+                premise: None,
+                dependencies: BTreeSet::from([assumptions.len()]),
+            });
+            assumptions.push(Some(formula));
+        }
+        let bits = || {
+            (0..assumptions.len())
+                .map(|_| Bool::fresh_const("dependency"))
+                .collect::<Vec<_>>()
+        };
+        let slots = (0..limits.max_rule_slots)
+            .map(|_| {
+                let rules: Vec<_> = RULES
+                    .iter()
+                    .map(|&rule| (rule, Bool::fresh_const("proof_rule")))
+                    .collect();
+                let tags: Vec<_> = rules.iter().map(|(_, tag)| tag.clone()).collect();
+                solver.assert(at_most(&tags, 1));
+                let active = Bool::or(&tags);
+                let (output, _) =
+                    Tree::symbolic(&solver, &active, atoms.len(), cap, limits.max_finop_arity);
+                Slot {
+                    active,
+                    rules,
+                    output,
+                    dependencies: bits(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let root_dependencies = bits();
+        let query = Self {
+            context,
+            checked,
+            limits,
+            solver,
+            atoms,
+            slots,
+            routing,
+            inputs,
+            ambient,
+            assumptions,
+            root_dependencies,
+        };
+        query.constrain(&target);
+        Ok(query)
+    }
+
+    fn source(&self, index: SourceIndex) -> Option<&Tree> {
+        match index {
+            SourceIndex::Slot(i) => Some(&self.slots[i].output),
+            SourceIndex::Leaf(i) => self.inputs[i].formula.as_ref(),
+            SourceIndex::Judgment(_) => unreachable!(),
+        }
+    }
+
+    fn routed_bits(&self, position: Position, present: &Bool) -> Vec<Bool> {
+        let picks = self.routing.picks(position);
+        choose(
+            &self.solver,
+            present,
+            &picks.values().cloned().collect::<Vec<_>>(),
+        );
+        let mut terms = vec![Vec::new(); self.assumptions.len()];
+        for (&index, pick) in picks {
+            match index {
+                SourceIndex::Slot(j) => {
+                    self.solver.assert(pick.implies(&self.slots[j].active));
+                    for (choices, bit) in terms.iter_mut().zip(&self.slots[j].dependencies) {
+                        choices.push(Bool::and(&[pick.clone(), bit.clone()]));
+                    }
+                }
+                SourceIndex::Leaf(k) => {
+                    if self.inputs[k].formula.is_none() {
+                        self.solver.assert(pick.not());
+                    }
+                    for &a in &self.inputs[k].dependencies {
+                        terms[a].push(pick.clone());
+                    }
+                }
+                SourceIndex::Judgment(_) => unreachable!(),
+            }
+        }
+        terms.iter().map(|bits| Bool::or(bits)).collect()
+    }
+
+    fn constrain(&self, target: &Tree) {
+        let solver = &self.solver;
+        let root_bits = self.routed_bits(None, &Bool::from_bool(true));
+        for (&index, pick) in self.routing.picks(None) {
+            if let Some(formula) = self.source(index) {
+                solver.assert(pick.implies(formula.same(target)));
+            }
+        }
+        for (a, (bit, selected)) in self.root_dependencies.iter().zip(root_bits).enumerate() {
+            solver.assert(bit.eq(selected));
+            if a >= self.ambient.len() {
+                solver.assert(bit.not());
+            }
+        }
+        if let Some(bound) = self.limits.max_root_dependencies {
+            solver.assert(at_most(&self.root_dependencies, bound));
+        }
+        let mut incoming = vec![Vec::new(); self.slots.len()];
+        for (i, slot) in self.slots.iter().enumerate() {
+            if i == 0 {
+                solver.assert(
+                    slot.active
+                        .eq(&self.routing.picks(None)[&SourceIndex::Slot(0)]),
+                );
+            } else {
+                solver.assert(slot.active.implies(&self.slots[i - 1].active));
+                solver.assert(slot.active.implies(Bool::or(&incoming[i])));
+            }
+            self.constrain_slot(i, slot, target.capacity(), &mut incoming);
+        }
+    }
+
+    fn constrain_slot(&self, i: usize, slot: &Slot, cap: usize, incoming: &mut [Vec<Bool>]) {
+        let solver = &self.solver;
+        let arity = self.limits.max_finop_arity;
+        let (major, edges) = Tree::symbolic(solver, &slot.active, self.atoms.len(), cap, arity);
+        let args: Vec<_> = (0..arity.max(2))
+            .map(|p| major.operand(p, &edges, solver))
+            .collect();
+        let mut inputs = Vec::new();
+        let mut deps = Vec::new();
+        for p in 0..premise_width(self.limits) {
+            let present = Bool::fresh_const("premise_present");
+            solver.assert(present.implies(&slot.active));
+            let input = Tree::record(self.atoms.len(), cap, arity);
+            deps.push(self.routed_bits(Some((i, p)), &present));
+            for (&index, pick) in self.routing.picks(Some((i, p))) {
+                if let SourceIndex::Slot(j) = index {
+                    incoming[j].push(pick.clone());
+                }
+                if let Some(source) = self.source(index) {
+                    solver.assert(pick.implies(input.same(source)));
+                }
+            }
+            inputs.push((present, input));
+        }
+        for (rule, tag) in &slot.rules {
+            let connective = match rule {
+                ImplicationIntroduction | ImplicationElimination => Connective::Imp,
+                AndIntroduction | AndElimination => Connective::And,
+                OrIntroduction | OrElimination => Connective::Or,
+                _ => unreachable!(),
+            };
+            solver.assert(tag.implies(major.has_tag(connective)));
+            if matches!(
+                rule,
+                ImplicationIntroduction | AndIntroduction | OrIntroduction
+            ) {
+                solver.assert(tag.implies(major.same(&slot.output)));
+            }
+            // All six rules have at least one premise. For variable-length
+            // rules require the full operand list even at a smaller proof width.
+            let mut required = match rule {
+                AndIntroduction => args
+                    .iter()
+                    .take(arity)
+                    .map(Tree::present)
+                    .collect::<Vec<_>>(),
+                OrElimination => std::iter::once(Bool::from_bool(true))
+                    .chain(args.iter().take(arity).map(Tree::present))
+                    .collect(),
+                ImplicationElimination => vec![Bool::from_bool(true); 2],
+                _ => vec![Bool::from_bool(true)],
+            };
+            if matches!(rule, AndIntroduction | OrElimination) {
+                solver.assert(tag.implies(args[0].present()));
+            }
+            for missing in required.iter().skip(inputs.len()) {
+                solver.assert(tag.implies(missing.not()));
+            }
+            required.resize(inputs.len(), Bool::from_bool(false));
+            for (p, ((present, input), needed)) in inputs.iter().zip(required).enumerate() {
+                solver.assert(tag.implies(present.eq(needed)));
+                let matches = match (rule, p) {
+                    (ImplicationIntroduction, 0) => input.same(&args[1]),
+                    (ImplicationElimination | AndElimination | OrElimination, 0) => {
+                        input.same(&major)
+                    }
+                    (ImplicationElimination, 1) => input.same(&args[0]),
+                    (AndIntroduction, p) if p < arity => input.same(&args[p]),
+                    (OrElimination, _) => input.same(&slot.output),
+                    (OrIntroduction, 0) => Bool::or(
+                        &args
+                            .iter()
+                            .take(arity)
+                            .map(|arg| arg.same(input))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => Bool::from_bool(false),
+                };
+                solver.assert(Bool::and(&[tag.clone(), present.clone()]).implies(matches));
+            }
+            if *rule == AndElimination {
+                solver.assert(
+                    tag.implies(Bool::or(
+                        &args
+                            .iter()
+                            .take(arity)
+                            .map(|arg| arg.same(&slot.output))
+                            .collect::<Vec<_>>(),
+                    )),
+                );
+            }
+            if *rule == ImplicationElimination {
+                solver.assert(tag.implies(args[1].same(&slot.output)));
+            }
+            for (a, bit) in slot.dependencies.iter().enumerate() {
+                let contributions: Vec<_> = deps
+                    .iter()
+                    .enumerate()
+                    .map(|(p, row)| {
+                        let discharge = match (rule, p) {
+                            (ImplicationIntroduction, 0) => Some(&args[0]),
+                            (OrElimination, p) if p > 0 => args.get(p - 1),
+                            _ => None,
+                        };
+                        if let (Some(arg), Some(formula)) = (discharge, &self.assumptions[a]) {
+                            Bool::and(&[row[a].clone(), arg.same(formula).not()])
+                        } else {
+                            row[a].clone()
+                        }
+                    })
+                    .collect();
+                solver.assert(tag.implies(bit.eq(Bool::or(&contributions))));
+            }
+        }
+    }
+}
+
+/// Search the propositional fragment using the formula occurrence budget. Unsupported
+/// formulas in the checked context or goal are encoding errors, distinct from UNSAT.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn find_proof(
+    context: &ProofContext,
+    goal: &Expr<()>,
+    interpreter: &impl FormulaInterpreter,
+    limits: SearchLimits,
+    timings: &Timings,
+) -> Result<(CheckedFormula, Derivation), SearchError> {
+    let _total = timings.scope("total_ms");
+    let query = {
+        let _build = timings.scope("query_ms");
+        SatQuery::build(context, goal, interpreter, limits)?
+    };
+    let status = timings.check(&query.solver, "z3_sat_ms");
+    check_status(status, query.solver.get_reason_unknown(), limits)?;
+    let _decode = timings.scope("decode_ms");
+    let model = query
+        .solver
+        .get_model()
+        .ok_or_else(|| invalid("missing SAT model"))?;
+    let result = query.decode(&model)?;
+    Ok((query.checked, result))
+}
+
+type Evidence = (ProofInput, BTreeSet<usize>);
+
+impl SatQuery<'_> {
+    fn replay(
+        &self,
+        rule: ProofRule,
+        conclusion: &Expr<()>,
+        premises: Vec<Evidence>,
+        ids: &BTreeMap<usize, AssumptionId>,
+        model: &z3::Model,
+    ) -> Result<(NaturalDeductionProof, BTreeSet<usize>), SearchError> {
+        let mut deps = BTreeSet::new();
+        let mut discharge = |set: BTreeSet<usize>,
+                             operand: &Expr<()>|
+         -> Result<BTreeMap<AssumptionId, Expr<()>>, SearchError> {
+            let mut removed = BTreeMap::new();
+            for a in set {
+                if let Some(tree) = &self.assumptions[a]
+                    && tree.read(model, &self.atoms)? == *operand
+                {
+                    removed.insert(ids[&a], operand.clone());
+                } else {
+                    deps.insert(a);
+                }
+            }
+            Ok(removed)
+        };
+        let mut premises = premises.into_iter();
+        let (first, first_set) = premises
+            .next()
+            .ok_or_else(|| invalid("inference without premises"))?;
+        let proof = match rule {
+            ImplicationIntroduction if premises.len() == 0 => {
+                let (left, right) =
+                    operands(conclusion).ok_or_else(|| invalid("expected implication"))?;
+                if first.conclusion() != right {
+                    return Err(invalid("incorrect consequent"));
+                }
+                let discharged_formulas = discharge(first_set, left)?;
+                NaturalDeductionProof::ImplicationIntroduction {
+                    premise: first,
+                    discharged: discharged_formulas.keys().copied().collect(),
+                    discharged_formulas,
+                }
+            }
+            ImplicationElimination if premises.len() == 1 => {
+                let (second, other) = premises.next().unwrap();
+                let (left, right) = operands(first.conclusion())
+                    .ok_or_else(|| invalid("expected implication major"))?;
+                if second.conclusion() != left || conclusion != right {
+                    return Err(invalid("incorrect modus ponens operands"));
+                }
+                deps.extend(first_set);
+                deps.extend(other);
+                NaturalDeductionProof::ImplicationElimination {
+                    implication: first,
+                    antecedent: second,
+                }
+            }
+            AndIntroduction => {
+                let mut inputs = Vec::new();
+                for (input, set) in std::iter::once((first, first_set)).chain(premises) {
+                    deps.extend(set);
+                    inputs.push(input);
+                }
+                let args = inputs.iter().map(|p| p.conclusion().clone()).collect();
+                if conclusion.raw != RawExpr::Finop(Finop::And, args) {
+                    return Err(invalid("incorrect conjunction operands"));
+                }
+                NaturalDeductionProof::ConjunctionIntroduction { premises: inputs }
+            }
+            AndElimination | OrIntroduction if premises.len() == 0 => {
+                let (compound, part, op) = if rule == AndElimination {
+                    (first.conclusion(), conclusion, Finop::And)
+                } else {
+                    (conclusion, first.conclusion(), Finop::Or)
+                };
+                let RawExpr::Finop(actual, args) = &compound.raw else {
+                    return Err(invalid("expected connective"));
+                };
+                let operand = args
+                    .iter()
+                    .position(|arg| arg == part)
+                    .filter(|_| *actual == op)
+                    .ok_or_else(|| invalid("missing immediate operand"))?;
+                deps.extend(first_set);
+                if rule == AndElimination {
+                    NaturalDeductionProof::ConjunctionElimination {
+                        premise: first,
+                        operand,
+                    }
+                } else {
+                    NaturalDeductionProof::DisjunctionIntroduction {
+                        premise: first,
+                        operand,
+                    }
+                }
+            }
+            OrElimination => {
+                let RawExpr::Finop(Finop::Or, args) = &first.conclusion().raw else {
+                    return Err(invalid("expected disjunction major"));
+                };
+                if args.is_empty() || args.len() != premises.len() {
+                    return Err(invalid("incorrect number of cases"));
+                }
+                let mut cases = Vec::new();
+                for ((premise, set), operand) in premises.zip(args) {
+                    if premise.conclusion() != conclusion {
+                        return Err(invalid("incorrect case conclusion"));
+                    }
+                    let discharged_formulas = discharge(set, operand)?;
+                    cases.push(DisjunctionCase {
+                        premise,
+                        discharged: discharged_formulas.keys().copied().collect(),
+                        discharged_formulas,
+                    });
+                }
+                deps.extend(first_set);
+                NaturalDeductionProof::DisjunctionElimination {
+                    disjunction: first,
+                    cases,
+                }
+            }
+            _ => return Err(invalid("invalid rule or arity")),
+        };
+        Ok((proof, deps))
+    }
+    fn decode(&self, model: &z3::Model) -> Result<Derivation, SearchError> {
+        let bits = |row: &[Bool]| {
+            row.iter()
+                .enumerate()
+                .filter_map(|(i, b)| truth(model, b).then_some(i))
+                .collect::<BTreeSet<_>>()
+        };
+        let mut derived: Vec<Option<Evidence>> = vec![None; self.slots.len()];
+        let mut ids: BTreeMap<usize, AssumptionId> =
+            self.ambient.iter().copied().enumerate().collect();
+        let evidence = |position: Position,
+                        derived: &[Option<Evidence>],
+                        ids: &mut BTreeMap<usize, AssumptionId>|
+         -> Result<Evidence, SearchError> {
+            match self.routing.selected(model, position)? {
+                SourceIndex::Slot(i) => derived[i]
+                    .clone()
+                    .ok_or_else(|| invalid("missing premise slot")),
+                SourceIndex::Leaf(i) => {
+                    let leaf = &self.inputs[i];
+                    let meaning = leaf
+                        .formula
+                        .as_ref()
+                        .ok_or_else(|| invalid("ineligible source"))?
+                        .read(model, &self.atoms)?;
+                    let input = if let Some(premise) = &leaf.premise {
+                        let input = super::super::proof::view_input(self.context, premise);
+                        if input.conclusion() == &meaning {
+                            input
+                        } else {
+                            ProofInput::local(
+                                meaning,
+                                NaturalDeductionProof::Reuse {
+                                    premise: input,
+                                    kind: ReuseKind::Resolved,
+                                },
+                            )
+                        }
+                    } else {
+                        let a = *leaf.dependencies.first().unwrap();
+                        let id = *ids
+                            .entry(a)
+                            .or_insert_with(|| AssumptionId(super::super::context::fresh()));
+                        ProofInput::local(
+                            meaning,
+                            NaturalDeductionProof::Assumption { assumption: id },
+                        )
+                    };
+                    Ok((input, leaf.dependencies.clone()))
+                }
+                SourceIndex::Judgment(_) => Err(invalid("unexpected judgment source")),
+            }
+        };
+        for (i, slot) in self.slots.iter().enumerate().rev() {
+            if !truth(model, &slot.active) {
+                continue;
+            }
+            let conclusion = slot.output.read(model, &self.atoms)?;
+            let rule = slot
+                .rules
+                .iter()
+                .find(|(_, tag)| truth(model, tag))
+                .map(|(r, _)| *r)
+                .ok_or_else(|| invalid("missing rule"))?;
+            let mut premises = Vec::new();
+            for p in 0..premise_width(self.limits) {
+                let pos = Some((i, p));
+                if self
+                    .routing
+                    .picks(pos)
+                    .values()
+                    .any(|pick| truth(model, pick))
+                {
+                    if premises.len() != p {
+                        return Err(invalid("non-prefix premises"));
+                    }
+                    premises.push(evidence(pos, &derived, &mut ids)?);
+                }
+            }
+            let (proof, deps) = self.replay(rule, &conclusion, premises, &ids, model)?;
+            if deps != bits(&slot.dependencies) {
+                return Err(invalid("inference dependency mismatch"));
+            }
+            derived[i] = Some((ProofInput::local(conclusion, proof), deps));
+        }
+        let (input, deps) = evidence(None, &derived, &mut ids)?;
+        if input.conclusion() != &self.checked.meaning()
+            || deps != bits(&self.root_dependencies)
+            || deps.iter().any(|&a| a >= self.ambient.len())
+            || self
+                .limits
+                .max_root_dependencies
+                .is_some_and(|b| deps.len() > b)
+        {
+            return Err(invalid(
+                "root conclusion or dependencies disagree with replay",
+            ));
+        }
+        Ok(finish_derivation(
+            self.context,
+            &self.checked,
+            input,
+            &self.ambient,
+            &deps,
+            BTreeSet::new(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

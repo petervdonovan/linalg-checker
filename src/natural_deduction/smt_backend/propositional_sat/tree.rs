@@ -1,10 +1,35 @@
-//! Canonical BFS occurrence records. Label zero denotes implication and
+//! Canonical BFS occurrence records. Label zero denotes a compound occurrence and
 //! labels 1..=atoms denote variables. An absent field has all bits false.
 use super::*;
 
 type Label = Vec<Bool>;
-type Row = [Label; 2];
-type Edges = Vec<[Vec<Bool>; 2]>;
+#[derive(Clone)]
+struct Row {
+    tag: Vec<Bool>,
+    fields: Vec<Label>,
+}
+type Edges = Vec<Vec<Vec<Bool>>>;
+#[derive(Clone, Copy)]
+pub(super) enum Connective {
+    Imp,
+    And,
+    Or,
+}
+use Connective::*;
+
+impl Row {
+    fn fresh(atoms: usize, width: usize) -> Self {
+        Self {
+            tag: (0..3).map(|_| Bool::fresh_const("connective")).collect(),
+            fields: (0..width).map(|_| fresh_label(atoms)).collect(),
+        }
+    }
+    fn absent(&self) -> Bool {
+        let mut bits = self.tag.clone();
+        bits.extend(self.fields.iter().flatten().cloned());
+        Bool::or(&bits).not()
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Tree {
@@ -18,6 +43,12 @@ fn label(atoms: usize, selected: Option<usize>) -> Label {
         .collect()
 }
 
+fn fresh_label(atoms: usize) -> Label {
+    (0..=atoms)
+        .map(|_| Bool::fresh_const("formula_field"))
+        .collect()
+}
+
 fn same_label(a: &Label, b: &Label) -> Bool {
     Bool::and(
         &a.iter()
@@ -28,7 +59,16 @@ fn same_label(a: &Label, b: &Label) -> Bool {
 }
 
 fn same_row(a: &Row, b: &Row) -> Bool {
-    Bool::and(&[same_label(&a[0], &b[0]), same_label(&a[1], &b[1])])
+    Bool::and(
+        &std::iter::once(same_label(&a.tag, &b.tag))
+            .chain(
+                a.fields
+                    .iter()
+                    .zip(&b.fields)
+                    .map(|(left, right)| same_label(left, right)),
+            )
+            .collect::<Vec<_>>(),
+    )
 }
 
 pub(super) fn operands(formula: &Expr<()>) -> Option<(&Expr<()>, &Expr<()>)> {
@@ -54,45 +94,71 @@ impl Tree {
         formula: &Expr<()>,
         atoms: &[Variable],
         cap: usize,
+        arity: usize,
     ) -> Result<Option<Self>, SearchError> {
+        let width = arity.max(2);
         let mut pending = std::collections::VecDeque::new();
         fn field<'a>(
             value: &'a Expr<()>,
             atoms: &[Variable],
-            pending: &mut std::collections::VecDeque<(&'a Expr<()>, &'a Expr<()>)>,
+            arity: usize,
+            pending: &mut std::collections::VecDeque<(Connective, Vec<&'a Expr<()>>)>,
         ) -> Result<Label, SearchError> {
-            let index = if let Some(children) = operands(value) {
-                pending.push_back(children);
-                0
-            } else if let RawExpr::Variable(v) = &value.raw
-                && let Ok(i) = atoms.binary_search(v)
-            {
-                i + 1
-            } else {
-                return Err(smt_dt::Error::Unsupported(
-                    "implication SAT requires Boolean variables and binary implication",
+            let unsupported = || {
+                smt_dt::Error::Unsupported(
+                    "propositional SAT requires Boolean variables, implication, conjunction or disjunction",
                 )
-                .into());
             };
-            Ok(label(atoms.len(), Some(index)))
+            let (tag, children) = match &value.raw {
+                RawExpr::Variable(v) => {
+                    let index = atoms.binary_search(v).map_err(|_| unsupported())?;
+                    return Ok(label(atoms.len(), Some(index + 1)));
+                }
+                RawExpr::Finop(op @ (Finop::And | Finop::Or), args) => {
+                    if args.len() > arity {
+                        return Err(smt_dt::Error::ArityLimit {
+                            actual: args.len(),
+                            limit: arity,
+                        }
+                        .into());
+                    }
+                    (
+                        if *op == Finop::And { And } else { Or },
+                        args.iter().collect(),
+                    )
+                }
+                _ => {
+                    let (left, right) = operands(value).ok_or_else(unsupported)?;
+                    (Imp, vec![left, right])
+                }
+            };
+            pending.push_back((tag, children));
+            Ok(label(atoms.len(), Some(0)))
         }
-        let root = field(formula, atoms, &mut pending)?;
+        let root = field(formula, atoms, arity, &mut pending)?;
         let mut rows = Vec::new();
         let mut size = 0;
-        while let Some((a, b)) = pending.pop_front() {
-            let row = [
-                field(a, atoms, &mut pending)?,
-                field(b, atoms, &mut pending)?,
-            ];
+        while let Some((tag, children)) = pending.pop_front() {
+            let mut fields = children
+                .into_iter()
+                .map(|v| field(v, atoms, arity, &mut pending))
+                .collect::<Result<Vec<_>, _>>()?;
             size += 1;
             if size <= cap {
-                rows.push(row);
+                fields.resize_with(width, || label(atoms.len(), None));
+                rows.push(Row {
+                    tag: label(2, Some(tag as usize)),
+                    fields,
+                });
             }
         }
         if size > cap {
             return Ok(None);
         }
-        rows.resize_with(cap, || std::array::from_fn(|_| label(atoms.len(), None)));
+        rows.resize_with(cap, || Row {
+            tag: label(2, None),
+            fields: vec![label(atoms.len(), None); width],
+        });
         Ok(Some(Self { root, rows }))
     }
 
@@ -101,14 +167,11 @@ impl Tree {
         enabled: &Bool,
         atoms: usize,
         cap: usize,
+        arity: usize,
     ) -> (Self, Edges) {
-        let fresh = || {
-            (0..=atoms)
-                .map(|_| Bool::fresh_const("formula_tag"))
-                .collect::<Label>()
-        };
-        let root = fresh();
-        choose(solver, enabled, &root);
+        let tree = Self::record(atoms, cap, arity);
+        let root = &tree.root;
+        choose(solver, enabled, root);
         // The true prefix denotes all compound occurrences assigned so far.
         let mut assigned = vec![Bool::from_bool(false); cap];
         if let Some(first) = assigned.first_mut() {
@@ -116,13 +179,25 @@ impl Tree {
         } else {
             solver.assert(root[0].not());
         }
-        let mut rows = Vec::with_capacity(cap);
         let mut edges = Vec::with_capacity(cap);
-        for i in 0..cap {
+        for (i, row) in tree.rows.iter().enumerate() {
             let active = assigned[i].clone();
-            let row: Row = std::array::from_fn(|_| fresh());
-            let destinations = row.each_ref().map(|field| {
-                choose(solver, &active, field);
+            choose(solver, &active, &row.tag);
+            let mut destinations = Vec::with_capacity(row.fields.len());
+            let mut previous = active.clone();
+            for (p, field) in row.fields.iter().enumerate() {
+                let present = Bool::or(field);
+                solver.assert(at_most(field, 1));
+                solver.assert(present.implies(&previous));
+                solver.assert(row.tag[Imp as usize].implies(if p < 2 {
+                    present.clone()
+                } else {
+                    present.not()
+                }));
+                if p >= arity {
+                    solver.assert(present.implies(&row.tag[Imp as usize]));
+                }
+                previous = present;
                 solver.assert(field[0].implies(assigned[cap - 1].not()));
                 let dest: Vec<_> = (0..cap)
                     .map(|j| {
@@ -140,12 +215,11 @@ impl Tree {
                 for j in i + 1..cap {
                     assigned[j] = Bool::or(&[assigned[j].clone(), dest[j].clone()]);
                 }
-                dest
-            });
-            rows.push(row);
+                destinations.push(dest);
+            }
             edges.push(destinations);
         }
-        (Self { root, rows }, edges)
+        (tree, edges)
     }
 
     pub(super) fn same(&self, other: &Self) -> Bool {
@@ -160,14 +234,27 @@ impl Tree {
         Bool::and(&bits)
     }
 
+    // A routed view is defined by its selected source; it needs no BFS circuitry.
+    pub(super) fn record(atoms: usize, cap: usize, arity: usize) -> Self {
+        Self {
+            root: fresh_label(atoms),
+            rows: (0..cap).map(|_| Row::fresh(atoms, arity.max(2))).collect(),
+        }
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.rows.len()
     }
 
-    pub(super) fn compound(&self) -> &Bool {
-        &self.root[0]
+    pub(super) fn has_tag(&self, tag: Connective) -> Bool {
+        self.rows
+            .first()
+            .map(|row| row.tag[tag as usize].clone())
+            .unwrap_or_else(|| Bool::from_bool(false))
     }
-
+    pub(super) fn present(&self) -> Bool {
+        Bool::or(&self.root)
+    }
     /// Extract a standalone canonical sequence for one immediate operand.
     pub(super) fn operand(&self, position: usize, edges: &Edges, solver: &Solver) -> Self {
         let cap = self.rows.len();
@@ -177,16 +264,12 @@ impl Tree {
         let root = self
             .rows
             .first()
-            .map(|row| row[position].clone())
+            .map(|row| row.fields[position].clone())
             .unwrap_or_else(|| label(atoms, None));
-        let rows = (0..cap)
-            .map(|_| {
-                std::array::from_fn(|_| {
-                    (0..=atoms)
-                        .map(|_| Bool::fresh_const("aligned_field"))
-                        .collect()
-                })
-            })
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| Row::fresh(atoms, row.fields.len()))
             .collect();
         let out = Self { root, rows };
         let mut members: Vec<Bool> = Vec::with_capacity(cap);
@@ -194,7 +277,12 @@ impl Tree {
         for (i, row) in self.rows.iter().enumerate() {
             let mut incoming = vec![edges[0][position][i].clone()];
             for (h, member) in members.iter().enumerate() {
-                let child = Bool::or(&[edges[h][0][i].clone(), edges[h][1][i].clone()]);
+                let child = Bool::or(
+                    &edges[h]
+                        .iter()
+                        .map(|field| field[i].clone())
+                        .collect::<Vec<_>>(),
+                );
                 incoming.push(Bool::and(&[member.clone(), child]));
             }
             let member = Bool::or(&incoming);
@@ -219,9 +307,7 @@ impl Tree {
         let mut absent = Bool::from_bool(false);
         for (end, row) in count.iter().zip(&out.rows) {
             absent = Bool::or(&[absent, end.clone()]);
-            solver.assert(
-                absent.implies(Bool::or(&row.iter().flatten().cloned().collect::<Vec<_>>()).not()),
-            );
+            solver.assert(absent.implies(row.absent()));
         }
         out
     }
@@ -257,10 +343,16 @@ impl Tree {
         let root = resolve(&self.root)?;
         let mut rows = Vec::new();
         for row in &self.rows {
-            if row[0].iter().all(|b| !truth(model, b)) {
+            let Some(tag) = row.tag.iter().position(|bit| truth(model, bit)) else {
                 break;
-            }
-            rows.push([resolve(&row[0])?, resolve(&row[1])?]);
+            };
+            let children = row
+                .fields
+                .iter()
+                .take_while(|field| field.iter().any(|b| truth(model, b)))
+                .map(&mut resolve)
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push((tag, children));
         }
         if next != rows.len() {
             return Err(invalid("incorrect number of compound occurrences"));
@@ -275,11 +367,26 @@ impl Tree {
                     .ok_or_else(|| invalid("invalid occurrence edge")),
             }
         }
-        for (i, [left, right]) in rows.into_iter().enumerate().rev() {
-            values[i] = Some(implication(
-                take(left, &mut values)?,
-                take(right, &mut values)?,
-            ));
+        for (i, (tag, children)) in rows.into_iter().enumerate().rev() {
+            let args = children
+                .into_iter()
+                .map(|v| take(v, &mut values))
+                .collect::<Result<Vec<_>, _>>()?;
+            values[i] = Some(if tag == Imp as usize {
+                let [left, right] = args
+                    .try_into()
+                    .map_err(|_| invalid("invalid implication arity"))?;
+                implication(left, right)
+            } else {
+                Expr::new(RawExpr::Finop(
+                    if tag == And as usize {
+                        Finop::And
+                    } else {
+                        Finop::Or
+                    },
+                    args,
+                ))
+            });
         }
         take(root, &mut values)
     }
