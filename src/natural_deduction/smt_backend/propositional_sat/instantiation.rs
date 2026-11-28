@@ -59,7 +59,7 @@ impl SatQuery<'_> {
                 }
             })
             .collect::<Vec<_>>();
-        let bounds = self.limits.expressions.unwrap();
+        let bounds = self.limits.expressions;
         // Both roots are fixed by the same certified or local judgment pick.
         let term = Tree::record(&self.syntax, bounds.term);
         let domain = Tree::record(&self.syntax, bounds.ty);

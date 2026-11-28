@@ -572,36 +572,6 @@ impl Tree {
             })
             .unwrap_or_else(|| Bool::from_bool(false))
     }
-    #[cfg(test)]
-    pub(super) fn restrict_propositional(
-        &self,
-        solver: &Solver,
-        s: &Syntax,
-        variables: &[Datatype],
-    ) {
-        let allowed = [
-            s.connective("Implies", None),
-            s.connective("Finite", Some("And")),
-            s.connective("Finite", Some("Or")),
-        ];
-        for row in &self.rows {
-            for (i, tag) in row.tag.iter().enumerate() {
-                if !allowed.contains(&i) {
-                    solver.assert(tag.not());
-                }
-            }
-        }
-        for (i, (_, value)) in s.leaves.iter().enumerate() {
-            if !variables.contains(value) {
-                for field in
-                    std::iter::once(&self.root).chain(self.rows.iter().flat_map(|r| &r.fields))
-                {
-                    solver.assert(field[i + 1].not());
-                }
-            }
-        }
-    }
-
     pub(super) fn present(&self) -> Bool {
         Bool::or(&self.root)
     }

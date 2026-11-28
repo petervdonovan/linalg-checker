@@ -77,7 +77,7 @@ fn compound_witness_both_directions_and_exact_budgets() {
     let (forall, opened) = repeated();
     let c = context(std::slice::from_ref(&forall));
     let mut limits = bounds(1, 3, 2, 2);
-    limits.expressions.as_mut().unwrap().term = 1;
+    limits.expressions.term = 1;
     let d = prove(&c, &opened, limits).unwrap();
     assert!(
         matches!(d.proof,NaturalDeductionProof::UniversalElimination{assignments,..} if assignments.values().eq([&not("p")]))
@@ -92,7 +92,7 @@ fn compound_witness_both_directions_and_exact_budgets() {
     assert!(
         matches!(d.proof,NaturalDeductionProof::ExistentialIntroduction{assignments,..} if assignments.values().eq([&not("p")]))
     );
-    limits.expressions.as_mut().unwrap().term = 0;
+    limits.expressions.term = 0;
     no_proof(&c, &exists, limits);
     no_proof(&context(&[forall]), &opened, limits);
 }
@@ -138,7 +138,7 @@ fn vacuous_opening_requires_exact_domain_evidence() {
     c.assume(c.check(&eq).unwrap(), vec![]).unwrap();
     let goal = exists(ty);
     let mut limits = bounds(1, 2, 0, 2);
-    limits.expressions.as_mut().unwrap().term = 0;
+    limits.expressions.term = 0;
     let q = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
     assert_eq!(q.solver.check(), SatResult::Sat);
     for (k, j) in q.judgments.iter().enumerate() {
@@ -154,7 +154,7 @@ fn vacuous_opening_requires_exact_domain_evidence() {
             }
         );
     }
-    limits.expressions.as_mut().unwrap().ty = 0;
+    limits.expressions.ty = 0;
     no_proof(&c, &goal, limits);
 }
 
@@ -178,158 +178,6 @@ fn local_judgments_have_their_own_dependency_identity() {
     assert!(
         matches!(d.proof,NaturalDeductionProof::ExistentialCaseElimination{discharged,case:ProofInput::Local{proof,..},..} if discharged.len()==2 && matches!(*proof,NaturalDeductionProof::UniversalElimination{..}))
     );
-}
-
-type ComparisonCase = (
-    &'static str,
-    ProofContext,
-    Expr<()>,
-    SearchLimits,
-    usize,
-    ProofRule,
-    SatResult,
-);
-fn comparison_cases() -> Vec<ComparisonCase> {
-    let p = atom("p");
-    let forall = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
-    let exists = typed_quantifier(Finop::Exists, "x", TypeExpr::Bool, atom("x"));
-    let (major, opened) = repeated();
-    let mut short = bounds(1, 3, 2, 2);
-    short.expressions.as_mut().unwrap().term = 0;
-    vec![
-        (
-            "rfl",
-            context(&[]),
-            comparison(p.clone(), Cmp::Eq, p.clone()),
-            bounds(1, 1, 0, 0),
-            1,
-            EqualityReflexivity,
-            SatResult::Sat,
-        ),
-        (
-            "rfl_unequal",
-            context(&[]),
-            comparison(p.clone(), Cmp::Eq, atom("q")),
-            bounds(1, 1, 0, 0),
-            1,
-            EqualityReflexivity,
-            SatResult::Unsat,
-        ),
-        (
-            "forall_leaf",
-            context(&[forall]),
-            p.clone(),
-            bounds(1, 1, 0, 2),
-            1,
-            UniversalElimination,
-            SatResult::Sat,
-        ),
-        (
-            "exists_leaf",
-            context(&[p]),
-            exists,
-            bounds(1, 1, 0, 2),
-            1,
-            ExistentialIntroduction,
-            SatResult::Sat,
-        ),
-        (
-            "forall_repeated_compound",
-            context(std::slice::from_ref(&major)),
-            opened.clone(),
-            bounds(1, 3, 2, 2),
-            5,
-            UniversalElimination,
-            SatResult::Sat,
-        ),
-        (
-            "forall_short_term",
-            context(&[major]),
-            opened,
-            short,
-            5,
-            UniversalElimination,
-            SatResult::Unsat,
-        ),
-    ]
-}
-
-#[test]
-fn instantiated_proofs_agree_with_qf_dt() {
-    for (name, c, goal, limits, native, rule, expected) in comparison_cases() {
-        let sat = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
-        let mut limits = limits;
-        limits.expressions.as_mut().unwrap().formula = native;
-        let dt = reference_rules(&c, &goal, limits, true).unwrap();
-        sat.solver.assert(sat.rule(0, rule));
-        dt.solver
-            .assert(dt.proofs.applies_rule(&dt.root, rule).unwrap());
-        assert_eq!(sat.solver.check(), expected, "{name}");
-        assert_eq!(
-            dt.solver.check(),
-            expected,
-            "{name}: {:?}",
-            dt.solver.get_reason_unknown()
-        );
-        if expected == SatResult::Sat {
-            let actual = sat.decode(&sat.solver.get_model().unwrap()).unwrap();
-            let old = dt.decode(&dt.solver.get_model().unwrap()).unwrap();
-            assert_eq!(actual.assumptions, old.assumptions);
-            assert_eq!(actual.required_variables, old.required_variables);
-        }
-    }
-}
-
-#[test]
-#[ignore = "paired unhinted rfl and instantiation timings"]
-fn compare_instantiation_sat_times() {
-    println!(
-        "case,solver,proof_slots,formula_slots,term_slots,type_slots,result,build_ms,solve_ms,replay_ms"
-    );
-    for (name, c, goal, limits, native, _, expected) in comparison_cases() {
-        for sat in [true, false] {
-            let mut limits = limits;
-            if !sat {
-                limits.expressions.as_mut().unwrap().formula = native;
-            }
-            let start = Instant::now();
-            let measure =
-                |solver: &Solver,
-                 decode: &dyn Fn(&z3::Model) -> Result<Derivation, SearchError>| {
-                    let built = Instant::now();
-                    let status = solver.check();
-                    let solved = Instant::now();
-                    if status == SatResult::Sat {
-                        decode(&solver.get_model().unwrap()).unwrap();
-                    }
-                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.;
-                    let b = limits.expressions.unwrap();
-                    println!(
-                        "{name},{},{},{},{},{},{status:?},{:.2},{:.2},{:.2}",
-                        if sat { "SAT" } else { "QF_DT" },
-                        limits.max_rule_slots,
-                        b.formula,
-                        b.term,
-                        b.ty,
-                        ms(built - start),
-                        ms(solved - built),
-                        ms(solved.elapsed())
-                    );
-                    if status == SatResult::Unknown {
-                        println!("solver diagnostic: {:?}", solver.get_reason_unknown());
-                    } else {
-                        assert_eq!(status, expected);
-                    }
-                };
-            if sat {
-                let q = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
-                measure(&q.solver, &|m| q.decode(m));
-            } else {
-                let q = reference_rules(&c, &goal, limits, true).unwrap();
-                measure(&q.solver, &|m| q.decode(m));
-            }
-        }
-    }
 }
 
 #[test]
@@ -403,7 +251,7 @@ fn contextual_witness_judgment_preserves_scope_and_dependencies() {
         .unwrap();
     let goal = typed_quantifier(Finop::Exists, "z", TypeExpr::Real, p);
     let mut limits = bounds(1, 1, 0, 2);
-    limits.expressions.as_mut().unwrap().term = 0;
+    limits.expressions.term = 0;
     let d = prove(&c, &goal, limits).unwrap();
     assert_eq!(
         d.assumptions,

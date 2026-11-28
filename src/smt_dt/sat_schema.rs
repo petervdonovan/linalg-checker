@@ -333,3 +333,34 @@ impl ExprDatatype {
         self.node("NatLiteral", &[self.natural(n)])
     }
 }
+
+#[cfg(test)]
+impl ExprDatatype {
+    pub(crate) fn occurrence_count(&self, value: &Datatype) -> usize {
+        let name = value.decl().name();
+        if name.ends_with(".Finite") {
+            let mut args = field(value, 1).unwrap();
+            let mut count = 1;
+            while args.num_children() == 2 {
+                count += self.occurrence_count(&field(&args, 0).unwrap());
+                args = field(&args, 1).unwrap();
+            }
+            return count;
+        }
+        let children = value
+            .children()
+            .into_iter()
+            .filter_map(|c| c.as_datatype())
+            .filter(|c| {
+                [&self.schema.expr, &self.schema.ty, &self.schema.list]
+                    .iter()
+                    .any(|s| s.sort == c.get_sort())
+            })
+            .collect::<Vec<_>>();
+        usize::from(!children.is_empty())
+            + children
+                .iter()
+                .map(|c| self.occurrence_count(c))
+                .sum::<usize>()
+    }
+}

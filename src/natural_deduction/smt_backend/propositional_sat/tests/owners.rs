@@ -239,7 +239,7 @@ fn declaration_type_budget_and_wrong_edges() {
     );
     let c = context(&[p]);
     let mut limits = bounds(2, 2, 0, 2);
-    limits.expressions.as_mut().unwrap().term = 0;
+    limits.expressions.term = 0;
     let q = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
     assert_eq!(q.solver.check(), SatResult::Sat);
     q.decode(&q.solver.get_model().unwrap()).unwrap();
@@ -267,7 +267,7 @@ fn declaration_type_budget_and_wrong_edges() {
         q.solver.check_assumptions(&[q.slots[1].ty.same(&wrong)]),
         SatResult::Unsat
     );
-    limits.expressions.as_mut().unwrap().ty = 0;
+    limits.expressions.ty = 0;
     assert!(matches!(
         find_proof(&c, &goal, &SurfaceInterpreter, limits, &Timings::default()),
         Err(SearchError::NoProofWithinBounds(_))
@@ -281,7 +281,7 @@ fn owner_clause_rejects_case_dependent_major_and_escaping_nonce() {
     let (c, goal, limits) = owner_fixture(true);
     let mut q = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
     q.solver = z3::Tactic::new("sat").solver();
-    let cap = limits.expressions.unwrap().formula;
+    let cap = limits.expressions.formula;
     let major = Tree::record(&q.syntax, cap);
     let domain = Tree::record(&q.syntax, cap);
     let deps = (0..3)
@@ -325,119 +325,6 @@ fn owner_clause_rejects_case_dependent_major_and_escaping_nonce() {
         ]),
         SatResult::Sat
     );
-}
-
-#[test]
-fn eigenvariable_differential() {
-    for exists in [false, true] {
-        let p = atom("p");
-        let (c, goal) = if exists {
-            (
-                context(&[typed_quantifier(
-                    Finop::Exists,
-                    "x",
-                    TypeExpr::Nat,
-                    p.clone(),
-                )]),
-                p,
-            )
-        } else {
-            (
-                context(std::slice::from_ref(&p)),
-                typed_quantifier(Finop::Forall, "x", TypeExpr::Nat, p),
-            )
-        };
-        for slots in [1, 2] {
-            let limits = bounds(slots, 1, 0, if exists { 3 } else { 2 });
-            let old = reference_rules(&c, &goal, limits, true).unwrap();
-            let new = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
-            // Compare the two encodings of the owner rule itself. At this
-            // budget any such proof has the owner at the root and a leaf branch.
-            let rule = if exists {
-                ExistentialElimination
-            } else {
-                UniversalIntroduction
-            };
-            old.solver
-                .assert(old.proofs.applies_rule(&old.root, rule).unwrap());
-            new.solver.assert(new.rule(0, rule));
-            if slots == 2 {
-                let decl_pos = usize::from(exists);
-                old.solver.assert(
-                    old.routing
-                        .as_ref()
-                        .unwrap()
-                        .pick(Some((0, decl_pos)), SourceIndex::Slot(1)),
-                );
-                new.solver
-                    .assert(&new.routing.picks(Some((0, decl_pos)))[&SourceIndex::Slot(1)]);
-                for (p, source) in if exists {
-                    vec![(0, SourceIndex::Leaf(0)), (2, SourceIndex::Slot(1))]
-                } else {
-                    vec![(1, SourceIndex::Leaf(0))]
-                } {
-                    old.solver
-                        .assert(old.routing.as_ref().unwrap().pick(Some((0, p)), source));
-                    new.solver.assert(&new.routing.picks(Some((0, p)))[&source]);
-                }
-            }
-            let expected = if slots == 1 {
-                SatResult::Unsat
-            } else {
-                SatResult::Sat
-            };
-            assert_eq!(new.solver.check(), expected);
-            assert_eq!(
-                old.solver.check(),
-                expected,
-                "exists={exists} slots={slots}"
-            );
-            if slots == 2 {
-                let expected = old.decode(&old.solver.get_model().unwrap()).unwrap();
-                let actual = new.decode(&new.solver.get_model().unwrap()).unwrap();
-                assert_eq!(expected.assumptions, actual.assumptions);
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "paired unhinted eigenvariable timings"]
-fn compare_eigenvariable_sat_times() {
-    println!("rule,solver,proof_slots,formula_slots,status,build_ms,solve_ms,replay_ms");
-    for exists in [false, true] {
-        let (c, goal, limits) = owner_fixture(exists);
-        for n in [2, 3] {
-            for sat in [true, false] {
-                let mut limits = SearchLimits {
-                    max_rule_slots: n,
-                    ..limits
-                };
-                if exists && !sat {
-                    limits.expressions.as_mut().unwrap().formula += 2;
-                } // two conjunction list cells
-                let start = Instant::now();
-                let measure=|solver:&Solver,decode:&dyn Fn(&z3::Model)->Result<Derivation,SearchError>|{
-                let built=Instant::now();
-                let status=solver.check();
-                let solved=Instant::now();
-                if status==SatResult::Sat{decode(&solver.get_model().unwrap()).unwrap();}
-                let millis=|d:std::time::Duration|d.as_secs_f64()*1000.;
-                println!("{},{},{n},{},{status:?},{:.2},{:.2},{:.2}",if exists{"exists_elim"}else{"forall_intro"},if sat{"SAT"}else{"QF_DT"},limits.expressions.unwrap().formula,millis(built-start),millis(solved-built),millis(solved.elapsed()));
-                if status==SatResult::Unknown{println!("solver diagnostic: {:?}",solver.get_reason_unknown());}else{
-                    assert_eq!(status,if n==3{SatResult::Sat}else{SatResult::Unsat});
-                }
-            };
-                if sat {
-                    let query = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
-                    measure(&query.solver, &|m| query.decode(m));
-                } else {
-                    let query = reference_rules(&c, &goal, limits, true).unwrap();
-                    measure(&query.solver, &|m| query.decode(m));
-                }
-            }
-        }
-    }
 }
 
 #[test]

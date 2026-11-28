@@ -1,5 +1,7 @@
 # Summary of the bounded encoding
 
+> Historical design note. The SAT-only backend and its current budgets are documented in the [proof-search README](../src/natural_deduction/README.md#standalone-smt-proof-search). The earlier QF_DT implementation is available in Git at `baf9d2f`.
+
 **Group** · ***SMT variable*** · *Fixed input or identity*
 
 - **Query**

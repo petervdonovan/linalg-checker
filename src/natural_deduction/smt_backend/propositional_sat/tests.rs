@@ -1,7 +1,6 @@
 use super::super::tests::{atom, context, quantified_limits, replay};
 use super::tree::implication;
 use super::*;
-use std::time::Instant;
 
 fn run(c: &ProofContext, goal: &Expr<()>, limits: SearchLimits) -> Result<Derivation, SearchError> {
     let (_, d) = find_proof(c, goal, &SurfaceInterpreter, limits, &Timings::default())?;
@@ -152,375 +151,6 @@ fn implication_sat_boolean_assertions_and_provenance() {
                 .into_iter()
                 .map(|child| child.as_bool().expect("non-Boolean operand")),
         );
-    }
-}
-
-// All ordered argument lists with a given total number of connective occurrences.
-fn tuples(by_size: &[Vec<Datatype>], length: usize, size: usize) -> Vec<Vec<Datatype>> {
-    if length == 0 {
-        return if size == 0 { vec![vec![]] } else { vec![] };
-    }
-    let mut lists = Vec::new();
-    for head_size in 0..=size {
-        for tail in tuples(by_size, length - 1, size - head_size) {
-            for head in &by_size[head_size] {
-                lists.push(
-                    std::iter::once(head.clone())
-                        .chain(tail.iter().cloned())
-                        .collect(),
-                );
-            }
-        }
-    }
-    lists
-}
-
-fn native_reference<'a>(
-    c: &'a ProofContext,
-    goal: &Expr<()>,
-    limits: SearchLimits,
-) -> Result<Query<'a>, SearchError> {
-    reference_rules(c, goal, limits, false)
-}
-fn reference_rules<'a>(
-    c: &'a ProofContext,
-    goal: &Expr<()>,
-    limits: SearchLimits,
-    owners: bool,
-) -> Result<Query<'a>, SearchError> {
-    let query = Query::build_with_layouts(
-        c,
-        goal,
-        &SurfaceInterpreter,
-        limits,
-        "prop_ref",
-        true,
-        true,
-        ProofLayout::Topological { distinct: false },
-    )?;
-    for slot in &query.slots {
-        let mut choices = vec![query.proofs.is_unused(slot)?];
-        if owners {
-            choices.extend([
-                query.proofs.is_variable_declaration(slot)?,
-                query.proofs.is_case_declaration(slot)?,
-            ]);
-        }
-        for rule in RULES {
-            if !owners
-                && !matches!(
-                    rule,
-                    ImplicationIntroduction
-                        | ImplicationElimination
-                        | AndIntroduction
-                        | AndElimination
-                        | OrIntroduction
-                        | OrElimination
-                )
-            {
-                continue;
-            }
-            choices.push(query.proofs.applies_rule(slot, rule)?);
-        }
-        query.solver.assert(Bool::or(&choices));
-    }
-    Ok(query)
-}
-
-fn reference<'a>(
-    c: &'a ProofContext,
-    goal: &Expr<()>,
-    limits: SearchLimits,
-) -> Result<Query<'a>, SearchError> {
-    let cap = limits.expressions.unwrap().formula;
-    let mut native = limits;
-    // The explicit finite domain below supplies the full occurrence bound for
-    // this propositional oracle. Its unused quantifier branches would only add
-    // unconstrained selectors and model-search work.
-    native.expressions = None;
-    let mut q = native_reference(c, goal, native)?;
-    let mut variables: Vec<_> = c
-        .types
-        .types
-        .iter()
-        .filter(|(_, ty)| **ty == TypeExpr::Bool)
-        .map(|(v, _)| v.clone())
-        .collect();
-    variables.sort();
-    let mut by_size = vec![
-        variables
-            .iter()
-            .map(|v| {
-                q.expressions
-                    .encode(&Expr::<()>::new(RawExpr::Variable(v.clone())))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-    ];
-    for size in 1..=cap {
-        let mut values = Vec::new();
-        for args in tuples(&by_size, 2, size - 1) {
-            values.push(q.expressions.implication(&args[0], &args[1])?);
-        }
-        for len in 0..=limits.max_finop_arity {
-            for args in tuples(&by_size, len, size - 1) {
-                for op in [Finop::And, Finop::Or] {
-                    values.push(q.expressions.finite(op, &args)?);
-                }
-            }
-        }
-        by_size.push(values);
-    }
-    let member = |formula: &Datatype| {
-        Bool::or(
-            &by_size
-                .iter()
-                .flatten()
-                .map(|v| formula.eq(v))
-                .collect::<Vec<_>>(),
-        )
-    };
-    q.solver.assert(member(&q.target));
-    for slot in &q.slots {
-        q.solver.assert(
-            q.proofs
-                .is_unused(slot)?
-                .not()
-                .implies(member(&q.proofs.conclusion(slot)?)),
-        );
-    }
-    for (k, leaf) in q.leaves.iter().enumerate() {
-        let allowed = member(&q.proofs.conclusion(&leaf.value)?);
-        // Oversized context leaves can be present in the context but never selected.
-        for position in std::iter::once(None).chain(
-            (0..q.slots.len()).flat_map(|i| (0..limits.max_premises).map(move |p| Some((i, p)))),
-        ) {
-            q.solver.assert(
-                q.routing.as_ref().unwrap().picks(position)[&SourceIndex::Leaf(k)]
-                    .implies(&allowed),
-            );
-        }
-    }
-    Ok(q)
-}
-fn propositional_query<'a>(
-    c: &'a ProofContext,
-    goal: &Expr<()>,
-    limits: SearchLimits,
-) -> Result<SatQuery<'a>, SearchError> {
-    let mut q = SatQuery::build(c, goal, &SurfaceInterpreter, limits)?;
-    let variables = c
-        .types
-        .types
-        .iter()
-        .filter(|(_, ty)| **ty == TypeExpr::Bool)
-        .map(|(v, _)| {
-            q.codec
-                .encode(&Expr::<()>::new(RawExpr::Variable(v.clone())))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for (i, slot) in q.slots.iter().enumerate() {
-        for rule in [
-            UniversalIntroduction,
-            ExistentialElimination,
-            UniversalElimination,
-            ExistentialIntroduction,
-            EqualityReflexivity,
-        ] {
-            q.solver.assert(q.rule(i, rule).not());
-        }
-        slot.output
-            .restrict_propositional(&q.solver, &q.syntax, &variables);
-    }
-    for temp in q.inputs.iter().filter(|input| input.premise.is_none()) {
-        temp.formula
-            .as_ref()
-            .unwrap()
-            .restrict_propositional(&q.solver, &q.syntax, &variables);
-    }
-    Ok(q)
-}
-fn compare(c: &ProofContext, goal: &Expr<()>, limits: SearchLimits) {
-    let status = match reference(c, goal, limits) {
-        Ok(baseline) => {
-            let status = baseline.solver.check();
-            if status == SatResult::Sat {
-                let d = baseline
-                    .decode(&baseline.solver.get_model().unwrap())
-                    .unwrap();
-                assert_eq!(d.assumptions, replay(c, &d.proof, goal));
-            }
-            status
-        }
-        Err(SearchError::NoProofWithinBounds(_)) => SatResult::Unsat,
-        Err(e) => panic!("{e}"),
-    };
-    let actual = match propositional_query(c, goal, limits) {
-        Ok(q) => {
-            let status = q.solver.check();
-            if status == SatResult::Sat {
-                let d = q.decode(&q.solver.get_model().unwrap()).unwrap();
-                assert_eq!(replay(c, &d.proof, goal), d.assumptions);
-            }
-            status
-        }
-        Err(SearchError::NoProofWithinBounds(_)) => SatResult::Unsat,
-        Err(e) => panic!("{e}"),
-    };
-    assert_eq!(actual, status, "goal={goal:?}, limits={limits:?}");
-}
-
-#[test]
-fn implication_sat_differential() {
-    let p = atom("p");
-    let q = atom("q");
-    let atoms = [p.clone(), q.clone()];
-    let mut goals = atoms.to_vec();
-    for antecedent in &atoms {
-        for consequent in &atoms {
-            goals.push(implication(antecedent.clone(), consequent.clone()));
-        }
-    }
-    for facts in [
-        vec![],
-        vec![p.clone()],
-        vec![p.clone(), implication(p.clone(), q.clone())],
-    ] {
-        let c = context(&facts);
-        for goal in &goals {
-            for n in 0..=2 {
-                let limits = SearchLimits {
-                    max_finop_arity: 0,
-                    ..quantified_limits(n, 1)
-                };
-                compare(&c, goal, limits);
-            }
-        }
-    }
-}
-
-#[test]
-fn differential_direct_connectives() {
-    let p = atom("p");
-    let q = atom("q");
-    for make in [and, or] {
-        for args in [
-            vec![],
-            vec![p.clone()],
-            vec![p.clone(), q.clone()],
-            vec![q.clone(), q.clone()],
-        ] {
-            let value = make(args);
-            for slots in 0..=1 {
-                let limits = bounds(slots, 1, 2, 3);
-                compare(&context(&[p.clone(), q.clone()]), &value, limits);
-                compare(&context(std::slice::from_ref(&value)), &q, limits);
-            }
-        }
-    }
-    // Large concrete leaves can remain available in the reference's physical
-    // storage while exceeding the direct budget.
-    let large = and(vec![and(vec![]), p.clone()]);
-    compare(&context(&[large]), &p, bounds(1, 1, 2, 1));
-}
-
-#[test]
-#[ignore = "paired propositional query timings"]
-fn compare_propositional_sat_times() {
-    let p = atom("p");
-    let q = atom("q");
-    let r = atom("r");
-    let s = atom("s");
-    let chain = vec![
-        p.clone(),
-        implication(p.clone(), q.clone()),
-        implication(q.clone(), r.clone()),
-    ];
-    let shared = vec![p.clone(), implication(p.clone(), q.clone())];
-    let case = vec![or(vec![p.clone(), p.clone()])];
-    let fixtures = [
-        (
-            "chained",
-            chain.clone(),
-            r.clone(),
-            bounds(2, 1, 2, 2),
-            1,
-            true,
-        ),
-        (
-            "chained_short",
-            chain,
-            r.clone(),
-            bounds(1, 1, 2, 2),
-            1,
-            false,
-        ),
-        (
-            "wide_projection",
-            vec![and(vec![p.clone(), q.clone(), r, s.clone()])],
-            s,
-            bounds(1, 1, 4, 1),
-            5,
-            true,
-        ),
-        (
-            "shared_conjunction",
-            shared,
-            and(vec![q.clone(), q]),
-            bounds(2, 1, 2, 2),
-            3,
-            true,
-        ),
-        ("case", case.clone(), p.clone(), bounds(1, 1, 2, 3), 3, true),
-        ("case_short", case, p, bounds(1, 1, 2, 2), 3, false),
-    ];
-    println!("case,solver,proof_slots,formula_slots,result,build_ms,solve_ms,replay_ms");
-    for (name, facts, goal, limits, native_cap, expected) in fixtures {
-        let c = context(&facts);
-        for sat in [true, false] {
-            let mut limits = limits;
-            if !sat {
-                limits.expressions.as_mut().unwrap().formula = native_cap;
-            }
-            let start = Instant::now();
-            let measure =
-                |solver: &Solver,
-                 decode: &dyn Fn(&z3::Model) -> Result<Derivation, SearchError>| {
-                    let built = Instant::now();
-                    let status = solver.check();
-                    let solved = Instant::now();
-                    if status == SatResult::Sat {
-                        let d = decode(&solver.get_model().unwrap()).unwrap();
-                        assert_eq!(d.assumptions, replay(&c, &d.proof, &goal));
-                    }
-                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.;
-                    println!(
-                        "{name},{},{},{},{status:?},{:.2},{:.2},{:.2}",
-                        if sat { "sat" } else { "qf_dt" },
-                        limits.max_rule_slots,
-                        limits.expressions.unwrap().formula,
-                        ms(built - start),
-                        ms(solved - built),
-                        ms(solved.elapsed())
-                    );
-                    assert_eq!(
-                        status,
-                        if expected {
-                            SatResult::Sat
-                        } else {
-                            SatResult::Unsat
-                        },
-                        "{name}: {:?}",
-                        solver.get_reason_unknown()
-                    );
-                };
-            if sat {
-                let query = propositional_query(&c, &goal, limits).unwrap();
-                measure(&query.solver, &|model| query.decode(model));
-            } else {
-                let query = native_reference(&c, &goal, limits).unwrap();
-                measure(&query.solver, &|model| query.decode(model));
-            }
-        }
     }
 }
 
@@ -745,3 +375,74 @@ fn disjunction_introduction_inside_both_cases_closes_the_proof() {
 mod owners;
 
 mod instantiation;
+
+#[test]
+fn shared_conjuncts_retain_distinct_source_bits_and_reject_a_tampered_witness() {
+    let p = atom("p");
+    let c = context(&[p.clone(), p.clone()]);
+    let goal = and(vec![p; 2]);
+    let mut q = SatQuery::build(&c, &goal, &SurfaceInterpreter, bounds(1, 1, 2, 2)).unwrap();
+    for i in 0..2 {
+        q.solver
+            .assert(&q.routing.picks(Some((0, i)))[&SourceIndex::Leaf(i)]);
+    }
+    q.solver.assert(q.rule(0, AndIntroduction));
+    assert_eq!(q.solver.check(), SatResult::Sat);
+    let model = q.solver.get_model().unwrap();
+    assert_eq!(q.decode(&model).unwrap().assumptions.len(), 2);
+    for i in 0..2 {
+        assert_eq!(
+            q.solver.check_assumptions(&[q.root_dependencies[i].not()]),
+            SatResult::Unsat
+        );
+    }
+    q.slots[0].dependencies[0] = Bool::from_bool(false);
+    assert!(matches!(
+        q.decode(&model),
+        Err(SearchError::InvalidModel(_))
+    ));
+}
+
+#[test]
+fn projection_checks_discarded_intermediate_formulas() {
+    let p = atom("p");
+    let c = context(std::slice::from_ref(&p));
+    for ill_typed in [false, true] {
+        let mut q = SatQuery::build(&c, &p, &SurfaceInterpreter, bounds(3, 2, 2, 2)).unwrap();
+        let left = if ill_typed {
+            Expr::new(RawExpr::NatLiteral(1))
+        } else {
+            atom("r")
+        };
+        let introduced = implication(left, p.clone());
+        // A proof may generate a predicate using a parameter absent from the
+        // input facts. A numeric antecedent fails independent type checking.
+        let compound = and(vec![p.clone(), introduced.clone()]);
+        for (i, rule, formula) in [
+            (0, AndElimination, &p),
+            (1, AndIntroduction, &compound),
+            (2, ImplicationIntroduction, &introduced),
+        ] {
+            let raw = q.codec.encode(formula).unwrap();
+            let tree = Tree::ground(&raw, &q.codec, &q.syntax, 2).unwrap().unwrap();
+            q.solver.assert(q.slots[i].output.same(&tree));
+            q.solver.assert(q.rule(i, rule));
+        }
+        for (slot, pos, source) in [
+            (0, 0, SourceIndex::Slot(1)),
+            (1, 0, SourceIndex::Leaf(0)),
+            (1, 1, SourceIndex::Slot(2)),
+            (2, 0, SourceIndex::Leaf(0)),
+        ] {
+            q.solver
+                .assert(&q.routing.picks(Some((slot, pos)))[&source]);
+        }
+        assert_eq!(q.solver.check(), SatResult::Sat);
+        let result = q.decode(&q.solver.get_model().unwrap());
+        if ill_typed {
+            assert!(matches!(result, Err(SearchError::InvalidModel(_))));
+        } else {
+            assert_eq!(result.unwrap().assumptions.len(), 1);
+        }
+    }
+}

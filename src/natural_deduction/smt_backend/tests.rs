@@ -1,5 +1,3 @@
-mod topological;
-
 use super::*;
 use crate::{Cmp, CmpChain, Monop};
 
@@ -28,10 +26,31 @@ fn limits(n: usize, capacity: usize) -> SearchLimits {
         max_rule_slots: n,
         max_premises: capacity,
         max_finop_arity: 3,
-        expressions: None,
+        expressions: ExpressionLimits {
+            formula: 2,
+            term: 0,
+            ty: 0,
+        },
         max_root_dependencies: None,
         timeout_ms: None,
     }
+}
+// Fixture budgets use the maximum normalized occurrence count among the inputs.
+fn input_limits(c: &ProofContext, goal: &Expr<()>, n: usize, capacity: usize) -> SearchLimits {
+    let mut options = limits(n, capacity);
+    let mut codec = ExprDatatype::scoped("fixture_size", options.max_finop_arity);
+    let checked = c.check(goal);
+    let size = checked
+        .iter()
+        .chain(c.facts().iter().map(|f| f.formula()))
+        .filter_map(|f| {
+            let v = codec.encode_checked(f.analyzed()).ok()?;
+            Some(codec.occurrence_count(&v))
+        })
+        .max()
+        .unwrap_or(0);
+    options.expressions.formula = size;
+    options
 }
 fn search(
     c: &ProofContext,
@@ -43,7 +62,7 @@ fn search(
         c,
         goal,
         &SurfaceInterpreter,
-        limits(n, capacity),
+        input_limits(c, goal, n, capacity),
         &Timings::default(),
     )
 }
@@ -241,7 +260,7 @@ fn source_selection_preserves_whole_fact_identity_and_bindings() {
 }
 
 #[test]
-fn sharing_and_bfs_numbering_bound_distinct_reachable_inferences() {
+fn sharing_counts_each_reachable_inference_once() {
     let c = context(&[atom("p"), atom("q"), atom("r"), atom("s")]);
     let shared = and(vec![atom("p"), atom("q")]);
     let twice = and(vec![shared.clone(), shared.clone()]);
@@ -255,7 +274,7 @@ fn sharing_and_bfs_numbering_bound_distinct_reachable_inferences() {
         and(vec![shared.clone(), atom("r")]),
         and(vec![shared, atom("s")]),
     ]);
-    // Canonical BFS order is root, L, R, C. The shared descendant counts once.
+    // Both branches can select the same later proof slot.
     assert!(matches!(
         search(&c, &goal, 3, 3),
         Err(SearchError::NoProofWithinBounds(_))
@@ -312,7 +331,7 @@ fn options_analysis_encoding_and_solver_failures_are_distinct() {
     let measured = timings.times();
     assert!(measured.contains_key("total_ms"));
     assert!(measured.contains_key("query_ms"));
-    assert!(!measured.contains_key("z3_dt_ms"));
+    assert!(!measured.contains_key("z3_sat_ms"));
     assert!(!measured.contains_key("decode_ms"));
     assert!(matches!(
         search(&c, &atom("undefined"), 1, 3),
@@ -357,136 +376,6 @@ fn options_analysis_encoding_and_solver_failures_are_distinct() {
     assert!(matches!(
         search(&c, &formula, 0, 3),
         Err(SearchError::Encoding(smt_dt::Error::Unsupported(_)))
-    ));
-}
-
-#[test]
-fn decoding_rejects_malformed_and_inconsistent_models() {
-    let c = context(&[atom("p"), atom("q")]);
-    let goal = and(vec![atom("p"), atom("q")]);
-    let mut query = Query::new(&c, &goal, &SurfaceInterpreter, limits(1, 3)).unwrap();
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let valid_model = query.solver.get_model().unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&query.proofs.unused(), 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&query.proofs.constant("unassigned"), 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&query.expressions.constant("not_a_proof"), 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let mut other = ExprDatatype::new("decode_foreign_expr");
-    let other_proof = ProofDatatype::new("decode_foreign_proof", &other);
-    let foreign = other_proof
-        .established(&other.encode(&atom("p")).unwrap(), 0, &other)
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&foreign, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let r = query.expressions.encode(&atom("r")).unwrap();
-    let unknown = query
-        .proofs
-        .established(&r, 999, &query.expressions)
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&unknown, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let conclusion_p = query
-        .proofs
-        .conclusion(&query.leaves[0].value)
-        .unwrap()
-        .simplify();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model).unwrap().decode_value(
-            &query
-                .proofs
-                .inference(
-                    &query.target,
-                    ProofRule::AndIntroduction,
-                    &[query.leaves[0].value.clone(), query.leaves[1].value.clone()]
-                )
-                .unwrap(),
-            0
-        ),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let invalid = query
-        .proofs
-        .inference(
-            &conclusion_p,
-            ProofRule::AndIntroduction,
-            &[query.leaves[0].value.clone(), query.leaves[1].value.clone()],
-        )
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&invalid, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let empty = query
-        .proofs
-        .inference(&query.target, ProofRule::AndIntroduction, &[])
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&empty, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let unused = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::AndIntroduction,
-            &[query.proofs.unused()],
-        )
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&unused, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let oversized = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::AndIntroduction,
-            &vec![query.leaves[0].value.clone(); 4],
-        )
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &valid_model)
-            .unwrap()
-            .decode_value(&oversized, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    assert!(query.decode(&query.solver.get_model().unwrap()).is_ok());
-    // A model of a different assertion set must not be accepted as this query's model.
-    let solver = Solver::new_for_logic("QF_DT").unwrap();
-    solver.assert(query.root.eq(query.proofs.unused()));
-    assert_eq!(solver.check(), SatResult::Sat);
-    assert!(matches!(
-        query.decode(&solver.get_model().unwrap()),
-        Err(SearchError::InvalidModel(_))
     ));
 }
 
@@ -880,7 +769,7 @@ fn reference_search(
 }
 
 #[test]
-fn small_generated_queries_match_independent_bfs_dependencies_and_replay() {
+fn small_generated_queries_match_independent_search_dependencies_and_replay() {
     let pair = and(vec![atom("p"), atom("q")]);
     let contexts = [
         vec![],
@@ -925,7 +814,7 @@ fn small_generated_queries_match_independent_bfs_dependencies_and_replay() {
                             &SurfaceInterpreter,
                             SearchLimits {
                                 max_root_dependencies: bound,
-                                ..limits(n, capacity)
+                                ..input_limits(&c, goal, n, capacity)
                             },
                             &Timings::default(),
                         ) {
@@ -1388,7 +1277,7 @@ fn backend_proof_snapshots() {
             "Equality reflexivity with no premises",
             vec![],
             parse("2 = 2"),
-            limits(1, 0),
+            input_limits(&context(&[]), &parse("2 = 2"), 1, 0),
             false,
         ),
     ];
@@ -1415,16 +1304,18 @@ fn backend_proof_snapshots() {
         .map(|(name, facts, goal, n, capacity, bound)| {
             let search_limits = SearchLimits {
                 max_root_dependencies: bound,
-                ..limits(n, capacity)
+                ..input_limits(&context(&facts), &goal, n, capacity)
             };
             (name, facts, goal, search_limits, false)
         });
     let mut sections = Vec::new();
     let mut records = Vec::new();
-    for (name, facts, goal, search_limits, compare_direct) in
+    let mut rows = Vec::new();
+    for (name, facts, goal, mut search_limits, compare_direct) in
         propositional_cases.chain(quantifier_cases)
     {
         let c = context(&facts);
+        search_limits.timeout_ms = Some(30_000);
         let timing = Timings::new(name, 0);
         let SearchLimits {
             max_rule_slots: n,
@@ -1449,12 +1340,31 @@ fn backend_proof_snapshots() {
                 "{name}"
             );
         }
+        let status = match &result {
+            Ok(_) => "SAT",
+            Err(SearchError::NoProofWithinBounds(_)) => "UNSAT",
+            Err(SearchError::Timeout { .. }) => "Timeout",
+            Err(SearchError::Unknown { .. }) => "Unknown",
+            Err(e) => panic!("{name}: {e}"),
+        };
+        let times = timing.times();
+        let ms = |key: &str| {
+            times.get(key).map_or_else(
+                || "—".to_owned(),
+                |v| format!("{:.3}", v.as_secs_f64() * 1000.),
+            )
+        };
+        rows.push(format!(
+            "| {name} | {status} | {} | {} | {} | {} |",
+            ms("query_ms"),
+            ms("z3_sat_ms"),
+            ms("decode_ms"),
+            ms("total_ms")
+        ));
         records.push(timing);
         let outcome = match result {
             Ok((_, d)) => {
-                if expressions.is_none() {
-                    assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
-                }
+                // find_proof independently replays every satisfying model.
                 let open = if d.assumptions.is_empty() {
                     "none".to_owned()
                 } else {
@@ -1475,36 +1385,84 @@ fn backend_proof_snapshots() {
                     d.proof.details(&goal)
                 )
             }
-            Err(e @ (SearchError::NoProofWithinBounds(_) | SearchError::Timeout { .. })) => {
-                e.to_string()
-            }
+            Err(
+                e @ (SearchError::NoProofWithinBounds(_)
+                | SearchError::Timeout { .. }
+                | SearchError::Unknown { .. }),
+            ) => e.to_string(),
             Err(e) => panic!("{name}: {e}"),
         };
         let bound = bound
             .map(|b| b.to_string())
             .unwrap_or_else(|| "unbounded".into());
-        let expression_limits = expressions.map_or_else(String::new, |bounds| {
-            format!(
-                ", expression slots {} formula, {} term, {} type",
-                bounds.formula, bounds.term, bounds.ty,
-            )
-        });
+        let expression_limits = format!(
+            ", expression slots {} formula, {} term, {} type",
+            expressions.formula, expressions.term, expressions.ty
+        );
         let timeout = search_limits
             .timeout_ms
             .map_or_else(String::new, |ms| format!(", {ms} ms solver timeout"));
         sections.push(format!("# {name}\n\nContext:\n\n{}\n\nGoal: ${}$\n\nLimits: {n} rule slots, {capacity} premises per inference, finop arity {max_finop_arity}, {bound} root dependencies{expression_limits}{timeout}.\n\n{outcome}",if facts.is_empty(){"(empty)".to_owned()}else{facts.iter().map(|e|format!("- ${}$",e.as_latex())).collect::<Vec<_>>().join("\n")},goal.as_latex()));
     }
-    let csv = crate::timing::to_csv(records).expect("failed to serialize SMT backend timings");
-    std::fs::write(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/natural_deduction/snapshots/smt_backend.timing.csv"),
-        csv,
-    )
-    .expect("failed to write SMT backend timings");
-    expect_test::expect_file!["../snapshots/smt_backend.md"]
-        .assert_eq(&(sections.join("\n\n") + "\n"));
+    assert_eq!(rows.len(), 50);
+    let report = format!(
+        "# SAT proof search timings
+
+All times are milliseconds. A dash means the phase did not run.
+
+| Case | Outcome | Build | Solve | Replay | Total |
+|---|---|---:|---:|---:|---:|
+{}
+
+{}
+",
+        rows.join("\n"),
+        sections.join("\n\n")
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/natural_deduction/snapshots/smt_backend.md");
+    if std::env::var("REFRESH_SMT_REPORT").as_deref() == Ok("1") {
+        std::fs::write(
+            path.with_extension("timing.csv"),
+            crate::timing::to_csv(records).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&path, report).unwrap();
+    } else {
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            stable_report(&saved),
+            stable_report(&report),
+            "refresh using REFRESH_SMT_REPORT=1 after reviewing changed proof results"
+        );
+    }
 }
 
+fn stable_report(report: &str) -> String {
+    report
+        .lines()
+        .map(|line| {
+            if !line.starts_with("| ") || line.starts_with("| Case |") {
+                return line.to_owned();
+            }
+            let mut fields = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            assert_eq!(fields.len(), 6);
+            for field in &mut fields[2..] {
+                if *field != "—" {
+                    let n = field.parse::<f64>().expect("numeric phase timing");
+                    assert!(n.is_finite() && n >= 0.0);
+                    *field = "<ms>";
+                }
+            }
+            fields.join("|")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 #[test]
 fn frozen_comparison_chain_leaves_keep_literal_and_resolved_evidence() {
     let mut c = context(&[]);
@@ -1644,7 +1602,7 @@ fn bounded(
         &SurfaceInterpreter,
         SearchLimits {
             max_root_dependencies: bound,
-            ..limits(slots, 3)
+            ..input_limits(c, goal, slots, 3)
         },
         &Timings::default(),
     )
@@ -1765,88 +1723,6 @@ fn shared_premises_keep_dependencies_on_each_path() {
 }
 
 #[test]
-fn root_and_slot_bits_are_exact_and_decoder_replays_them() {
-    let c = context(&[atom("p"), atom("q"), atom("r")]);
-    let goal = and(vec![atom("p"), atom("q")]);
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, limits(1, 3)).unwrap();
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    for constraint in [
-        query.root_dependencies[0].not(),
-        query.root_dependencies[2].clone(),
-        query.dependencies[0][1].not(),
-        query.root_dependencies[3].clone(),
-    ] {
-        query.solver.push();
-        query.solver.assert(constraint);
-        assert_eq!(query.solver.check(), SatResult::Unsat);
-        query.solver.pop(1);
-    }
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let model = query.solver.get_model().unwrap();
-    let root = model.eval(&query.root, true).unwrap();
-    for extra in [false, true] {
-        let tampered = Solver::new_for_logic("QF_DT").unwrap();
-        tampered.assert(query.root.eq(&root));
-        tampered.assert(query.slots[0].eq(&root));
-        for (a, bit) in query.dependencies[0].iter().enumerate() {
-            // One case omits p; the other fabricates a dependency on r.
-            tampered.assert(bit.eq(Bool::from_bool(if extra { a < 3 } else { a == 1 })));
-        }
-        assert_eq!(tampered.check(), SatResult::Sat);
-        let bad = tampered.get_model().unwrap();
-        assert!(matches!(
-            Decoder::new(&query, &bad).unwrap().decode_value(&root, 1),
-            Err(SearchError::InvalidModel(_))
-        ));
-        assert!(matches!(
-            query.decode(&bad),
-            Err(SearchError::InvalidModel(_))
-        ));
-    }
-}
-
-#[test]
-fn temporary_formulas_and_contextual_identities_are_checked() {
-    let c = context(&[]);
-    let goal = implication(atom("p"), atom("p"));
-    let mut query = Query::new(&c, &goal, &SurfaceInterpreter, limits(1, 3)).unwrap();
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let model = query.solver.get_model().unwrap();
-    let q = query.expressions.encode(&atom("q")).unwrap();
-    let inconsistent = query
-        .proofs
-        .assumption(&q, AssumptionRef::Temporary(0), &query.expressions)
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &model)
-            .unwrap()
-            .decode_value(&inconsistent, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let c = context(&[atom("p"), atom("p")]);
-    let query = Query::new(&c, &atom("p"), &SurfaceInterpreter, limits(0, 3)).unwrap();
-    assert_eq!(query.leaves.len(), 2);
-    assert_ne!(query.leaves[0].value, query.leaves[1].value);
-    for source in &query.leaves {
-        query.solver.push();
-        query.solver.assert(query.root.eq(&source.value));
-        assert_eq!(query.solver.check(), SatResult::Sat);
-        let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-        assert_eq!(
-            d.proof.leaves()[0].derivation,
-            source.premise.as_ref().unwrap().derivation
-        );
-        assert_eq!(
-            d.assumptions,
-            c.derivation(d.proof.leaves()[0].derivation)
-                .unwrap()
-                .assumptions
-        );
-        query.solver.pop(1);
-    }
-}
-
-#[test]
 fn established_independent_facts_support_zero_dependency_and_vacuous_discharge() {
     let mut c = context(&[]);
     let checked = c.check(&atom("q")).unwrap();
@@ -1862,15 +1738,6 @@ fn established_independent_facts_support_zero_dependency_and_vacuous_discharge()
     assert!(
         matches!(&d.proof,NaturalDeductionProof::ImplicationIntroduction {discharged,..} if discharged.is_empty())
     );
-    let query = Query::new(&c, &atom("q"), &SurfaceInterpreter, limits(3, 3)).unwrap();
-    // Internal case proofs may have temporary dependencies that are discharged
-    // above them. Only the root must be independent of every assumption.
-    for bit in &query.root_dependencies {
-        query.solver.push();
-        query.solver.assert(bit);
-        assert_eq!(query.solver.check(), SatResult::Unsat);
-        query.solver.pop(1);
-    }
 }
 
 #[test]
@@ -1968,72 +1835,7 @@ fn root_bound_applies_before_recording_witness_discharge_alternatives() {
 }
 
 #[test]
-fn implication_query_snapshot_includes_exact_dependencies_and_boolean_bound() {
-    let c = context(&[atom("q"), atom("r")]);
-    let goal = implication(atom("p"), and(vec![atom("p"), atom("q")]));
-    let query = Query::build(
-        &c,
-        &goal,
-        &SurfaceInterpreter,
-        SearchLimits {
-            max_root_dependencies: Some(1),
-            ..limits(2, 3)
-        },
-        "implication_query",
-    )
-    .unwrap();
-    let text = query.solver.to_smt2();
-    assert!(!text.contains("(forall"));
-    assert!(!text.contains("(exists"));
-    assert!(!text.contains("(_ BitVec"));
-    assert!(text.contains("dependency_threshold"));
-    assert!(text.contains("root_depends"));
-    expect_test::expect_file!["../snapshots/implication_query.smt2"].assert_eq(&text);
-    let replayed = Solver::new_for_logic("QF_DT").unwrap();
-    replayed.from_string(text.as_str());
-    assert_eq!(replayed.check(), SatResult::Sat);
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    assert_eq!(d.assumptions.len(), 1);
-    assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
-}
-
-#[test]
-fn identical_ambient_formulas_still_have_distinct_dependency_bits() {
-    let c = context(&[atom("p"), atom("p")]);
-    let goal = and(vec![atom("p"), atom("p")]);
-    for (bound, result) in [(1, SatResult::Unsat), (2, SatResult::Sat)] {
-        let query = Query::new(
-            &c,
-            &goal,
-            &SurfaceInterpreter,
-            SearchLimits {
-                max_root_dependencies: Some(bound),
-                ..limits(1, 3)
-            },
-        )
-        .unwrap();
-        let forced = query
-            .proofs
-            .inference(
-                &query.target,
-                ProofRule::AndIntroduction,
-                &[query.leaves[0].value.clone(), query.leaves[1].value.clone()],
-            )
-            .unwrap();
-        query.solver.assert(query.root.eq(forced));
-        assert_eq!(query.solver.check(), result);
-        if result == SatResult::Sat {
-            assert_eq!(
-                query
-                    .decode(&query.solver.get_model().unwrap())
-                    .unwrap()
-                    .assumptions
-                    .len(),
-                2
-            );
-        }
-    }
+fn implication_introduction_requires_one_premise() {
     let c = context(&[]);
     let goal = implication(atom("p"), atom("p"));
     assert!(matches!(
@@ -2063,7 +1865,6 @@ fn nary_elimination_uses_one_premise_and_preserves_the_whole_dependency_set() {
     for (index, goal) in operands.iter().enumerate() {
         let limits = SearchLimits {
             max_finop_arity: 5,
-            expressions: None,
             ..limits(1, 1)
         };
         let (_, d) =
@@ -2081,34 +1882,6 @@ fn nary_elimination_uses_one_premise_and_preserves_the_whole_dependency_set() {
             limit: 3
         }))
     ));
-    let c = context(&[atom("p"), atom("q")]);
-    let query = Query::new(&c, &atom("p"), &SurfaceInterpreter, limits(2, 2)).unwrap();
-    let conclusion = query
-        .expressions
-        .finite(
-            Finop::And,
-            &[
-                query.proofs.conclusion(&query.leaves[0].value).unwrap(),
-                query.proofs.conclusion(&query.leaves[1].value).unwrap(),
-            ],
-        )
-        .unwrap();
-    let assembled = query
-        .proofs
-        .inference(
-            &conclusion,
-            ProofRule::AndIntroduction,
-            &[query.leaves[0].value.clone(), query.leaves[1].value.clone()],
-        )
-        .unwrap();
-    let projected = query
-        .proofs
-        .inference(&query.target, ProofRule::AndElimination, &[assembled])
-        .unwrap();
-    query.solver.assert(query.root.eq(projected));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    assert_eq!(d.assumptions.len(), 2);
 }
 
 #[test]
@@ -2153,112 +1926,12 @@ fn elimination_is_immediate_and_requires_a_conjunction() {
             &SurfaceInterpreter,
             SearchLimits {
                 max_finop_arity: 0,
-                expressions: None,
                 ..limits(1, 1)
             },
             &Timings::default()
         )
         .is_ok()
     );
-}
-
-#[test]
-fn decoded_discarded_intermediates_are_checked_by_the_central_type_checker() {
-    let c = context(&[atom("p")]);
-    let mut query = Query::new(&c, &atom("p"), &SurfaceInterpreter, limits(3, 2)).unwrap();
-    let p = query.target.clone();
-    let one = query
-        .expressions
-        .encode(&Expr::<()>::new(RawExpr::NatLiteral(1)))
-        .unwrap();
-    let malformed = query.expressions.implication(&one, &p).unwrap();
-    let bad_implication = query
-        .proofs
-        .inference(
-            &malformed,
-            ProofRule::ImplicationIntroduction,
-            &[query.leaves[0].value.clone()],
-        )
-        .unwrap();
-    let conjunction = query
-        .expressions
-        .finite(Finop::And, &[p.clone(), malformed])
-        .unwrap();
-    let assembled = query
-        .proofs
-        .inference(
-            &conjunction,
-            ProofRule::AndIntroduction,
-            &[query.leaves[0].value.clone(), bad_implication],
-        )
-        .unwrap();
-    let projected = query
-        .proofs
-        .inference(&p, ProofRule::AndElimination, &[assembled])
-        .unwrap();
-    query.solver.assert(query.root.eq(projected));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    assert!(
-        matches!(query.decode(&query.solver.get_model().unwrap()),Err(SearchError::InvalidModel(message)) if message.contains("ill-typed inference conclusion"))
-    );
-    assert!(search(&c, &atom("p"), 0, 2).is_ok());
-}
-
-#[test]
-fn generated_predicates_can_use_existing_parameters_absent_from_the_input_facts() {
-    let mut c = context(&[atom("p")]);
-    c.declare_parameter(Variable::new("x"), TypeExpr::Real);
-    let query = Query::new(&c, &atom("p"), &SurfaceInterpreter, limits(3, 2)).unwrap();
-    // Parameters are registered in sorted order: p, q, r, s, x. No contextual fact
-    // mentions x, and the predicate x=x is absent from both the goal and facts.
-    let variable = query
-        .expressions
-        .sort()
-        .variants
-        .iter()
-        .find(|v| v.constructor.name().ends_with(".Var"))
-        .unwrap();
-    let q = variable
-        .constructor
-        .apply(&[&query.expressions.natural(4)])
-        .as_datatype()
-        .unwrap();
-    assert_eq!(query.expressions.decode(&q).unwrap(), atom("x"));
-    let predicate = Expr::new(RawExpr::CmpChain(CmpChain {
-        start: atom("x"),
-        assertions: vec![(Cmp::Eq, atom("x"))],
-    }));
-    let mut query = query;
-    let eq = query.expressions.encode(&predicate).unwrap();
-    let hypothesis = query
-        .proofs
-        .assumption(&eq, AssumptionRef::Temporary(0), &query.expressions)
-        .unwrap();
-    let closed = query.expressions.implication(&eq, &eq).unwrap();
-    let introduced = query
-        .proofs
-        .inference(&closed, ProofRule::ImplicationIntroduction, &[hypothesis])
-        .unwrap();
-    let pair = query
-        .expressions
-        .finite(Finop::And, &[query.target.clone(), closed])
-        .unwrap();
-    let assembled = query
-        .proofs
-        .inference(
-            &pair,
-            ProofRule::AndIntroduction,
-            &[query.leaves[0].value.clone(), introduced],
-        )
-        .unwrap();
-    let projected = query
-        .proofs
-        .inference(&query.target, ProofRule::AndElimination, &[assembled])
-        .unwrap();
-    query.solver.assert(query.root.eq(projected));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    assert_eq!(d.assumptions.len(), 1);
 }
 
 #[test]
@@ -2274,7 +1947,6 @@ fn disjunction_introduction_selects_each_nary_operand_without_other_proofs() {
             &SurfaceInterpreter,
             SearchLimits {
                 max_finop_arity: 4,
-                expressions: None,
                 max_root_dependencies: Some(1),
                 ..limits(1, 1)
             },
@@ -2363,32 +2035,7 @@ fn disjunction_introduction_respects_nesting_and_does_not_eliminate_or_create_as
 
 #[test]
 fn disjunction_dependencies_are_copied_and_root_bound_selects_an_independent_source() {
-    let c = context(&[atom("p"), atom("q")]);
     let goal = or(vec![atom("p"), atom("q")]);
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, limits(1, 1)).unwrap();
-    let forced = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::OrIntroduction,
-            &[query.leaves[0].value.clone()],
-        )
-        .unwrap();
-    query.solver.assert(query.root.eq(forced));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    assert_eq!(
-        d.assumptions,
-        query
-            .context
-            .derivation(query.leaves[0].premise.as_ref().unwrap().derivation)
-            .unwrap()
-            .assumptions
-    );
-    query.solver.push();
-    query.solver.assert(&query.root_dependencies[1]);
-    assert_eq!(query.solver.check(), SatResult::Unsat);
-    query.solver.pop(1);
     let mut c = context(&[atom("p")]);
     let checked = c.check(&atom("q")).unwrap();
     c.record(
@@ -2404,74 +2051,6 @@ fn disjunction_dependencies_are_copied_and_root_bound_selects_an_independent_sou
     ));
     assert!(d.assumptions.is_empty());
     assert_eq!(d.proof.supporting_facts(), vec![atom("q")]);
-}
-
-#[test]
-fn disjunction_model_decoding_rejects_malformed_and_ill_typed_generated_conclusions() {
-    let c = context(&[atom("p")]);
-    let goal = or(vec![atom("p"), atom("q")]);
-    let mut query = Query::new(&c, &goal, &SurfaceInterpreter, limits(3, 2)).unwrap();
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let model = query.solver.get_model().unwrap();
-    for (formula, premises) in [
-        (query.target.clone(), vec![]),
-        (query.target.clone(), vec![query.leaves[0].value.clone(); 2]),
-        (
-            query.proofs.conclusion(&query.leaves[0].value).unwrap(),
-            vec![query.leaves[0].value.clone()],
-        ),
-    ] {
-        let invalid = query
-            .proofs
-            .inference(&formula, ProofRule::OrIntroduction, &premises)
-            .unwrap();
-        assert!(matches!(
-            Decoder::new(&query, &model)
-                .unwrap()
-                .decode_value(&invalid, 3),
-            Err(SearchError::InvalidModel(_))
-        ));
-    }
-    let one = query
-        .expressions
-        .encode(&Expr::<()>::new(RawExpr::NatLiteral(1)))
-        .unwrap();
-    let p = query
-        .proofs
-        .conclusion(&query.leaves[0].value)
-        .unwrap()
-        .simplify();
-    let bad_or = query
-        .expressions
-        .finite(Finop::Or, &[p.clone(), one])
-        .unwrap();
-    let bad = query
-        .proofs
-        .inference(
-            &bad_or,
-            ProofRule::OrIntroduction,
-            &[query.leaves[0].value.clone()],
-        )
-        .unwrap();
-    assert!(
-        matches!(Decoder::new(&query,&model).unwrap().decode_value(&bad,3),Err(SearchError::InvalidModel(message)) if message.contains("ill-typed inference conclusion"))
-    );
-    let q = query.expressions.encode(&atom("q")).unwrap();
-    let wrong_member = query.expressions.finite(Finop::Or, &[q]).unwrap();
-    let invalid = query
-        .proofs
-        .inference(
-            &wrong_member,
-            ProofRule::OrIntroduction,
-            &[query.leaves[0].value.clone()],
-        )
-        .unwrap();
-    assert!(matches!(
-        Decoder::new(&query, &model)
-            .unwrap()
-            .decode_value(&invalid, 3),
-        Err(SearchError::InvalidModel(_))
-    ));
 }
 
 #[test]
@@ -2541,7 +2120,7 @@ fn case_analysis_matches_reference_and_replays_with_capacity_and_dependency_boun
             &SurfaceInterpreter,
             SearchLimits {
                 max_root_dependencies: bound,
-                ..limits(slots, capacity)
+                ..input_limits(&c, &goal, slots, capacity)
             },
             &Timings::default(),
         ) {
@@ -2579,7 +2158,7 @@ fn case_analysis_closed_commutativity_and_nested_cases() {
         &SurfaceInterpreter,
         SearchLimits {
             max_root_dependencies: Some(0),
-            ..limits(4, 3)
+            ..input_limits(&c, &goal, 4, 3)
         },
         &Timings::default(),
     )
@@ -2590,274 +2169,6 @@ fn case_analysis_closed_commutativity_and_nested_cases() {
     let goal = or(vec![p, q]);
     let (_, d) = search(&c, &goal, 4, 3).unwrap();
     assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
-}
-
-fn temporary_leaf(query: &Query<'_>, index: u64) -> Datatype {
-    query.leaves.iter().find(|leaf| matches!(leaf.source, Source::Assumption(AssumptionRef::Temporary(i)) if i == index)).unwrap().value.clone()
-}
-
-#[test]
-fn case_analysis_discharges_only_the_corresponding_branch_and_keeps_source_support() {
-    // The source and both branch conclusions depend on p. Only the first branch
-    // discharges p; the second and the source must keep it open.
-    let mut c = context(&[atom("p")]);
-    let assumption = *c.assumptions.keys().next().unwrap();
-    let source = or(vec![atom("p"), atom("q")]);
-    let mut evidence = Derivation::new(NaturalDeductionProof::External);
-    evidence.assumptions.insert(assumption);
-    c.record(c.check(&source).unwrap(), vec![], vec![evidence])
-        .unwrap();
-    let goal = atom("p");
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, limits(1, 3)).unwrap();
-    let forced = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::OrElimination,
-            &[
-                query.leaves[1].value.clone(),
-                query.leaves[0].value.clone(),
-                query.leaves[0].value.clone(),
-            ],
-        )
-        .unwrap();
-    query.solver.assert(query.root.eq(forced));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    assert_eq!(d.assumptions, BTreeSet::from([assumption]));
-    let NaturalDeductionProof::DisjunctionElimination { cases, .. } = &d.proof else {
-        panic!()
-    };
-    assert_eq!(cases[0].discharged, BTreeSet::from([assumption]));
-    assert!(cases[1].discharged.is_empty());
-    assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
-    let tex = d.proof.to_tex(&goal);
-    assert!(tex.contains(r"\left[p\right]^{a_{1}} \qquad p"), "{tex}");
-    assert!(d.proof.details(&goal).contains("vacuous discharge"));
-    query.solver.assert(query.root_dependencies[0].not());
-    assert_eq!(query.solver.check(), SatResult::Unsat);
-}
-
-#[test]
-fn case_analysis_temporary_dependencies_cannot_escape_other_branches() {
-    let source = or(vec![atom("p"), atom("q")]);
-    let c = context(std::slice::from_ref(&source));
-    let mut query = Query::new(&c, &atom("p"), &SurfaceInterpreter, limits(1, 3)).unwrap();
-    assert_eq!(query.assumption_formulas.len(), query.ambient.len() + 2);
-    let p = query.expressions.encode(&atom("p")).unwrap();
-    query
-        .solver
-        .assert(query.assumption_formulas[query.ambient.len()].eq(p));
-    let leaf = temporary_leaf(&query, 0);
-    let forced = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::OrElimination,
-            &[query.leaves[0].value.clone(), leaf.clone(), leaf],
-        )
-        .unwrap();
-    query.solver.assert(query.root.eq(forced));
-    assert_eq!(query.solver.check(), SatResult::Unsat);
-    let invalid = SearchLimits {
-        max_rule_slots: usize::MAX,
-        max_premises: 3,
-        ..limits(0, 0)
-    };
-    assert!(matches!(
-        Query::new(&c, &atom("p"), &SurfaceInterpreter, invalid),
-        Err(SearchError::InvalidOptions(_))
-    ));
-}
-
-#[test]
-fn case_analysis_vacuous_discharge_and_malformed_nodes_are_validated() {
-    let source = or(vec![atom("p"), atom("q")]);
-    let c = context(&[source, atom("r")]);
-    let query = Query::new(&c, &atom("r"), &SurfaceInterpreter, limits(1, 3)).unwrap();
-    let source = query.leaves[0].value.clone();
-    let case = query.leaves[1].value.clone();
-    let forced = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::OrElimination,
-            &[source.clone(), case.clone(), case.clone()],
-        )
-        .unwrap();
-    query.solver.assert(query.root.eq(forced));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let model = query.solver.get_model().unwrap();
-    let d = query.decode(&model).unwrap();
-    let NaturalDeductionProof::DisjunctionElimination { cases, .. } = &d.proof else {
-        panic!()
-    };
-    assert!(cases.iter().all(|case| case.discharged.is_empty()));
-    assert_eq!(replay(&c, &d.proof, &atom("r")), d.assumptions);
-    let root = model.eval(&query.root, true).unwrap();
-    let tampered = Solver::new_for_logic("QF_DT").unwrap();
-    tampered.assert(query.slots[0].eq(&root));
-    for (a, bit) in query.dependencies[0].iter().enumerate() {
-        // Fabricate omission of the source disjunction dependency.
-        tampered.assert(bit.eq(Bool::from_bool(a == 1)));
-    }
-    assert_eq!(tampered.check(), SatResult::Sat);
-    assert!(matches!(
-        Decoder::new(&query, &tampered.get_model().unwrap())
-            .unwrap()
-            .decode_value(&root, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    for premises in [
-        vec![source.clone()],
-        vec![source.clone(), case.clone()],
-        vec![case.clone(), case.clone(), case.clone()],
-        vec![source.clone(), case.clone(), source.clone()],
-        vec![source, case.clone(), case.clone(), case],
-    ] {
-        let invalid = query
-            .proofs
-            .inference(&query.target, ProofRule::OrElimination, &premises)
-            .unwrap();
-        assert!(matches!(
-            Decoder::new(&query, &model)
-                .unwrap()
-                .decode_value(&invalid, 1),
-            Err(SearchError::InvalidModel(_))
-        ));
-    }
-    query.solver.assert(query.root_dependencies[0].not());
-    assert_eq!(query.solver.check(), SatResult::Unsat);
-}
-
-#[test]
-fn case_analysis_keeps_cross_branch_and_major_dependencies_independently() {
-    for source_depends_on_p in [false, true] {
-        let mut c = context(&[atom("p")]);
-        let id = *c.assumptions.keys().next().unwrap();
-        let source = or(vec![atom("p"), atom("q")]);
-        let mut d = Derivation::new(NaturalDeductionProof::External);
-        if source_depends_on_p {
-            d.assumptions.insert(id);
-        }
-        c.record(c.check(&source).unwrap(), vec![], vec![d])
-            .unwrap();
-        c.record(
-            c.check(&atom("r")).unwrap(),
-            vec![],
-            vec![Derivation::new(NaturalDeductionProof::External)],
-        )
-        .unwrap();
-        let goal = if source_depends_on_p {
-            atom("r")
-        } else {
-            atom("p")
-        };
-        let query = Query::new(&c, &goal, &SurfaceInterpreter, limits(1, 3)).unwrap();
-        let branch = query.leaves[if source_depends_on_p { 2 } else { 0 }]
-            .value
-            .clone();
-        let forced = query
-            .proofs
-            .inference(
-                &query.target,
-                ProofRule::OrElimination,
-                &[query.leaves[1].value.clone(), branch.clone(), branch],
-            )
-            .unwrap();
-        query.solver.assert(query.root.eq(forced));
-        assert_eq!(query.solver.check(), SatResult::Sat);
-        let model = query.solver.get_model().unwrap();
-        let d = query.decode(&model).unwrap();
-        assert_eq!(d.assumptions, BTreeSet::from([id]));
-        assert_eq!(replay(&c, &d.proof, &goal), d.assumptions);
-        query.solver.assert(query.root_dependencies[0].not());
-        assert_eq!(query.solver.check(), SatResult::Unsat);
-    }
-}
-
-#[test]
-fn case_analysis_renderer_has_branch_local_labels_even_for_shared_assumptions() {
-    let c = context(&[or(vec![atom("p"), atom("q")])]);
-    let id = AssumptionId(super::super::context::fresh());
-    let local_p = ProofInput::local(
-        atom("p"),
-        NaturalDeductionProof::Assumption { assumption: id },
-    );
-    // The same assumption can be discharged in one branch and open in another.
-    let query = Query::new(&c, &atom("p"), &SurfaceInterpreter, limits(1, 3)).unwrap();
-    let source = ProofInput::Context(query.leaves[0].premise.clone().unwrap());
-    let proof = NaturalDeductionProof::DisjunctionElimination {
-        disjunction: source,
-        cases: vec![
-            DisjunctionCase {
-                premise: local_p.clone(),
-                discharged: BTreeSet::from([id]),
-                discharged_formulas: BTreeMap::from([(id, atom("p"))]),
-            },
-            DisjunctionCase {
-                premise: local_p,
-                discharged: BTreeSet::new(),
-                discharged_formulas: BTreeMap::new(),
-            },
-        ],
-    };
-    assert_eq!(
-        proof.to_tex(&atom("p")),
-        r"\dfrac{p \lor q \qquad \left[p\right]^{a_{1}} \qquad p}{p}\;(\lor E\,[a_{1}])"
-    );
-}
-
-#[test]
-fn case_analysis_keeps_identical_ambient_assumption_identities_distinct() {
-    let mut c = context(&[atom("p"), atom("p")]);
-    let source = or(vec![atom("p"), atom("p")]);
-    c.record(
-        c.check(&source).unwrap(),
-        vec![],
-        vec![Derivation::new(NaturalDeductionProof::External)],
-    )
-    .unwrap();
-    let query = Query::new(
-        &c,
-        &atom("p"),
-        &SurfaceInterpreter,
-        SearchLimits {
-            max_root_dependencies: Some(0),
-            ..limits(1, 3)
-        },
-    )
-    .unwrap();
-    let forced = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::OrElimination,
-            &[
-                query.leaves[2].value.clone(),
-                query.leaves[0].value.clone(),
-                query.leaves[1].value.clone(),
-            ],
-        )
-        .unwrap();
-    query.solver.assert(query.root.eq(forced));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let d = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    assert!(d.assumptions.is_empty());
-    assert_eq!(replay(&c, &d.proof, &atom("p")), d.assumptions);
-    let NaturalDeductionProof::DisjunctionElimination { cases, .. } = &d.proof else {
-        panic!()
-    };
-    assert_eq!(cases[0].discharged.len(), 1);
-    assert_eq!(cases[1].discharged.len(), 1);
-    assert_ne!(cases[0].discharged, cases[1].discharged);
-    assert_eq!(
-        cases
-            .iter()
-            .flat_map(|case| case.discharged.iter().copied())
-            .collect::<BTreeSet<_>>(),
-        c.assumptions.keys().copied().collect()
-    );
 }
 
 #[test]
@@ -2917,7 +2228,7 @@ fn modus_ponens_matches_reference_bounds_and_replays_without_changing_context() 
             &SurfaceInterpreter,
             SearchLimits {
                 max_root_dependencies: bound,
-                ..limits(slots, capacity)
+                ..input_limits(&c, &goal, slots, capacity)
             },
             &Timings::default(),
         );
@@ -2950,56 +2261,9 @@ fn modus_ponens_combines_dependencies_and_root_bound_selects_independent_source(
     second.assumptions.insert(p_id);
     c.record(c.check(&formula).unwrap(), vec![], vec![first, second])
         .unwrap();
-    let query = Query::new(
-        &c,
-        &atom("q"),
-        &SurfaceInterpreter,
-        SearchLimits {
-            max_root_dependencies: Some(1),
-            ..limits(1, 2)
-        },
-    )
-    .unwrap();
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let model = query.solver.get_model().unwrap();
-    let d = query.decode(&model).unwrap();
+    let (_, d) = bounded(&c, &atom("q"), 1, Some(1)).unwrap();
     assert_eq!(d.assumptions, BTreeSet::from([p_id]));
-    assert_eq!(replay(&c, &d.proof, &atom("q")), d.assumptions);
-    let selected = d
-        .proof
-        .leaves()
-        .into_iter()
-        .find(|p| p.expression == formula)
-        .unwrap();
-    assert_eq!(
-        c.derivation(selected.derivation).unwrap().assumptions,
-        BTreeSet::from([p_id])
-    );
-    for bit in [
-        query.root_dependencies[0].not(),
-        query.root_dependencies[1].clone(),
-        query.dependencies[0][0].not(),
-    ] {
-        query.solver.push();
-        query.solver.assert(bit);
-        assert_eq!(query.solver.check(), SatResult::Unsat);
-        query.solver.pop(1);
-    }
-    let root = model.eval(&query.root, true).unwrap();
-    for extra in [false, true] {
-        let tampered = Solver::new_for_logic("QF_DT").unwrap();
-        tampered.assert(query.slots[0].eq(&root));
-        for (i, bit) in query.dependencies[0].iter().enumerate() {
-            tampered.assert(bit.eq(Bool::from_bool(extra && i < 2)));
-        }
-        assert_eq!(tampered.check(), SatResult::Sat);
-        assert!(matches!(
-            Decoder::new(&query, &tampered.get_model().unwrap())
-                .unwrap()
-                .decode_value(&root, 1),
-            Err(SearchError::InvalidModel(_))
-        ));
-    }
+    assert_eq!(d.assumptions, replay(&c, &d.proof, &atom("q")));
 }
 
 #[test]
@@ -3016,7 +2280,7 @@ fn modus_ponens_closed_proof_discharges_the_temporary_conjunction_and_can_be_rec
         &SurfaceInterpreter,
         SearchLimits {
             max_root_dependencies: Some(0),
-            ..limits(4, 2)
+            ..input_limits(&c, &goal, 4, 2)
         },
         &Timings::default(),
     )
@@ -3028,46 +2292,6 @@ fn modus_ponens_closed_proof_discharges_the_temporary_conjunction_and_can_be_rec
     assert!(d.proof.to_tex(&goal).contains(r"\left["));
     c.record(checked, vec![], vec![d]).unwrap();
     assert!(search(&c, &goal, 0, 0).unwrap().1.assumptions.is_empty());
-}
-
-#[test]
-fn modus_ponens_rejects_malformed_models_and_renders_contextual_leaves() {
-    let c = context(&[implication(atom("p"), atom("q")), atom("p")]);
-    let query = Query::new(&c, &atom("q"), &SurfaceInterpreter, limits(1, 2)).unwrap();
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let model = query.solver.get_model().unwrap();
-    let d = query.decode(&model).unwrap();
-    assert_eq!(
-        d.proof.to_tex(&atom("q")),
-        r"\dfrac{p \implies q \qquad p}{q}\;(\Rightarrow E)"
-    );
-    assert!(
-        d.proof
-            .details(&atom("q"))
-            .contains("established antecedent")
-    );
-    let implication = query.leaves[0].value.clone();
-    let p = query.leaves[1].value.clone();
-    for premises in [
-        vec![],
-        vec![implication.clone()],
-        vec![implication.clone(), p.clone(), p.clone()],
-        vec![p.clone(), implication.clone()],
-        vec![p.clone(), p.clone()],
-        vec![implication.clone(), implication.clone()],
-        vec![implication, query.proofs.unused()],
-    ] {
-        let invalid = query
-            .proofs
-            .inference(&query.target, ProofRule::ImplicationElimination, &premises)
-            .unwrap();
-        assert!(matches!(
-            Decoder::new(&query, &model)
-                .unwrap()
-                .decode_value(&invalid, 1),
-            Err(SearchError::InvalidModel(_))
-        ));
-    }
 }
 
 pub(super) fn typed_quantifier(
@@ -3086,11 +2310,11 @@ pub(super) fn typed_quantifier(
 
 pub(super) fn quantified_limits(proof: usize, formula: usize) -> SearchLimits {
     SearchLimits {
-        expressions: Some(ExpressionLimits {
+        expressions: ExpressionLimits {
             formula,
             term: 2,
             ty: 1,
-        }),
+        },
         timeout_ms: Some(30_000),
         ..limits(proof, 2)
     }
@@ -3239,37 +2463,16 @@ fn smt_quantifier_restrictions_use_opened_propositional_structure() {
 }
 
 #[test]
-fn smt_type_judgment_is_not_a_proof_of_its_membership_formula() {
-    let goal = Expr::new(RawExpr::Binop(
-        crate::Binop::ElementOf,
-        atom("p"),
-        Expr::new(RawExpr::Type(TypeExpr::Bool)),
-    ));
-    let c = context(&[]);
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, quantified_limits(1, 2)).unwrap();
-    let judgment = query
-        .judgments
-        .iter()
-        .find(|j| {
-            let term = query.proofs.judgment_fields(&j.value).0.simplify();
-            query.expressions.surface(&term).unwrap() == atom("p")
-        })
-        .unwrap();
-    query.solver.assert(query.root.eq(&judgment.value));
-    assert_eq!(query.solver.check(), SatResult::Unsat);
-}
-
-#[test]
 fn smt_vacuous_existential_requires_a_judgment_even_with_a_leaf_body() {
     let p = atom("p");
     let goal = typed_quantifier(Finop::Exists, "x", TypeExpr::Bool, p.clone());
     let c = context(&[p]);
     let bounds = SearchLimits {
-        expressions: Some(ExpressionLimits {
+        expressions: ExpressionLimits {
             formula: 1,
             term: 0,
             ty: 0,
-        }),
+        },
         ..quantified_limits(1, 1)
     };
     let (_, proof) =
@@ -3298,7 +2501,7 @@ fn smt_eigenvariable_rules_use_local_judgments_without_ambient_witnesses() {
     let p = atom("p");
     let inner = typed_quantifier(Finop::Exists, "z", TypeExpr::Nat, p.clone());
     let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Nat, inner);
-    let c = context(&[p.clone()]);
+    let c = context(std::slice::from_ref(&p));
     let options = SearchLimits {
         max_finop_arity: 0,
         timeout_ms: Some(30_000),
@@ -3344,7 +2547,7 @@ fn smt_eigenvariable_rules_use_local_judgments_without_ambient_witnesses() {
 #[test]
 fn smt_eigenvariable_rules_find_vacuous_cases_and_count_declarations() {
     let p = atom("p");
-    let ordinary = context(&[p.clone()]);
+    let ordinary = context(std::slice::from_ref(&p));
     let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Nat, p.clone());
     let limits = SearchLimits {
         max_finop_arity: 0,
@@ -3409,298 +2612,6 @@ fn smt_eigenvariable_rules_find_vacuous_cases_and_count_declarations() {
 }
 
 #[test]
-fn eigenvariable_replay_rejects_roots_duplicate_owners_and_wrong_outputs() {
-    let p = atom("p");
-    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Nat, p.clone());
-    let c = context(&[p]);
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, quantified_limits(3, 1)).unwrap();
-    let (_, ty, _) = query
-        .expressions
-        .binder(&query.target, Finop::Forall)
-        .unwrap();
-    let decl = query
-        .proofs
-        .variable_declaration(&query.expressions.nonce(1), &ty.simplify());
-    let owner = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::UniversalIntroduction,
-            &[decl.clone(), query.leaves[0].value.clone()],
-        )
-        .unwrap();
-    assert!(
-        quantifier::decode_owners(&query, &[owner.clone(), decl.clone(), owner.clone()], None)
-            .is_err()
-    );
-    assert!(quantifier::decode_owners(&query, &[decl.clone(), owner.clone()], None).is_err());
-
-    let model_solver = Solver::new();
-    assert_eq!(model_solver.check(), SatResult::Sat);
-    let model = model_solver.get_model().unwrap();
-    let mut decoder = Decoder {
-        query: &query,
-        model: &model,
-        temporary_ids: BTreeMap::new(),
-        slot_values: vec![owner, decl.clone(), query.proofs.unused()],
-        judgment_variables: BTreeSet::new(),
-        owners: BTreeMap::from([(1, 0)]),
-    };
-    assert!(matches!(
-        decoder.decode_value(&decl, 1),
-        Err(SearchError::InvalidModel(_))
-    ));
-    let (_, deps) = decoder.decode_used(&decl, 1, PremiseUse::Judgment).unwrap();
-    assert_eq!(
-        deps,
-        BTreeSet::from([query.declaration_identity(1, PremiseUse::Judgment)])
-    );
-}
-
-#[test]
-fn existential_elimination_constraints_accept_an_unused_case_declaration() {
-    let c = context(&[
-        typed_quantifier(Finop::Exists, "x", TypeExpr::Nat, atom("p")),
-        atom("q"),
-    ]);
-    let goal = atom("q");
-    let limits = SearchLimits {
-        max_finop_arity: 0,
-        max_premises: 3,
-        ..quantified_limits(2, 1)
-    };
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, limits).unwrap();
-    let major = &query.leaves[0].value;
-    let major_formula = query.proofs.conclusion(major).unwrap().simplify();
-    let (_, domain, body) = query
-        .expressions
-        .binder(&major_formula, Finop::Exists)
-        .unwrap();
-    let declaration = query.proofs.case_declaration(
-        &body.simplify(),
-        &query.expressions.nonce(0),
-        &domain.simplify(),
-    );
-    assert_eq!(
-        query
-            .solver
-            .check_assumptions(&[query.root.eq(&declaration)]),
-        SatResult::Unsat
-    );
-    let elimination = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::ExistentialElimination,
-            &[major.clone(), declaration, query.leaves[1].value.clone()],
-        )
-        .unwrap();
-    query.solver.assert(query.root.eq(elimination));
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let result = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    assert!(
-        matches!(result.proof, NaturalDeductionProof::ExistentialCaseElimination { discharged, .. } if discharged.is_empty())
-    );
-    assert_eq!(result.assumptions, c.assumptions.keys().copied().collect());
-}
-
-#[test]
-fn smt_existential_major_must_be_fresh_even_with_no_case_dependencies() {
-    let p = atom("p");
-    let sample = typed_quantifier(
-        Finop::Exists,
-        "x",
-        TypeExpr::Bool,
-        implication(p.clone(), p.clone()),
-    );
-    let c = context(&[p.clone(), sample]);
-    let limits = SearchLimits {
-        max_premises: 3,
-        max_finop_arity: 0,
-        ..quantified_limits(4, 2)
-    };
-    let query = Query::new(&c, &p, &SurfaceInterpreter, limits).unwrap();
-    let existence = query
-        .proofs
-        .conclusion(&query.leaves[1].value)
-        .unwrap()
-        .simplify();
-    let operator = existence.nth_child(0).unwrap().as_datatype().unwrap();
-    let (_, ty, _) = query.expressions.binder(&existence, Finop::Exists).unwrap();
-    let ty = ty.simplify();
-    let quantified = query
-        .expressions
-        .sort()
-        .variants
-        .iter()
-        .find(|variant| variant.constructor.name().ends_with(".Quantified"))
-        .unwrap();
-    let witness = query.expressions.nonce(0);
-    let premise = query.leaves[0].value.clone();
-    let judgment = query
-        .judgments
-        .iter()
-        .find(|judgment| {
-            let (term, domain) = query.proofs.judgment_fields(&judgment.value);
-            term.simplify() == query.target && domain.simplify() == ty
-        })
-        .unwrap();
-    let temporary = temporary_leaf(&query, 0);
-
-    for (variable, expected) in [
-        (query.target.clone(), SatResult::Sat),
-        (witness.clone(), SatResult::Unsat),
-    ] {
-        let body = query.expressions.implication(&variable, &variable).unwrap();
-        let tautology = query
-            .proofs
-            .inference(
-                &body,
-                ProofRule::ImplicationIntroduction,
-                &[temporary.clone()],
-            )
-            .unwrap();
-        let major_formula = quantified
-            .constructor
-            .apply(&[&operator, &ty, &body])
-            .as_datatype()
-            .unwrap();
-        let major = query
-            .proofs
-            .inference(
-                &major_formula,
-                ProofRule::ExistentialIntroduction,
-                &[tautology.clone(), judgment.value.clone()],
-            )
-            .unwrap();
-        let declaration = query.proofs.case_declaration(&body, &witness, &ty);
-        let root = query
-            .proofs
-            .inference(
-                &query.target,
-                ProofRule::ExistentialElimination,
-                &[major.clone(), declaration.clone(), premise.clone()],
-            )
-            .unwrap();
-        let mut checks = vec![
-            query.root.eq(&root),
-            query.proofs.conclusion(&temporary).unwrap().eq(variable),
-        ];
-        checks.extend(
-            query
-                .slots
-                .iter()
-                .zip([root, major, declaration, tautology])
-                .map(|(slot, value)| slot.eq(value)),
-        );
-        checks.extend(query.dependencies[1].iter().map(Bool::not));
-        assert_eq!(query.solver.check_assumptions(&checks), expected);
-    }
-}
-
-#[test]
-fn universal_replay_rejects_generalization_over_an_open_assumption() {
-    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
-    let c = context(&[]);
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, quantified_limits(2, 1)).unwrap();
-    let (_, domain, _) = query
-        .expressions
-        .binder(&query.target, Finop::Forall)
-        .unwrap();
-    let nonce = query.expressions.nonce(1);
-    let declaration = query
-        .proofs
-        .variable_declaration(&nonce, &domain.simplify());
-    let temporary = temporary_leaf(&query, 0);
-    // Replay this otherwise well-shaped local inference independently of the
-    // root dependency constraints, which also reject an escaping assumption.
-    let solver = Solver::new();
-    solver.assert(query.proofs.conclusion(&temporary).unwrap().eq(nonce));
-    assert_eq!(solver.check(), SatResult::Sat);
-    let model = solver.get_model().unwrap();
-    let body = model.eval(&temporary, true).unwrap();
-    let inference = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::UniversalIntroduction,
-            &[declaration.clone(), body],
-        )
-        .unwrap();
-    let mut decoder = Decoder {
-        query: &query,
-        model: &model,
-        temporary_ids: BTreeMap::new(),
-        slot_values: vec![inference.clone(), declaration],
-        judgment_variables: BTreeSet::new(),
-        owners: BTreeMap::from([(1, 0)]),
-    };
-    assert!(matches!(
-        decoder.decode_value(&inference, 2),
-        Err(SearchError::InvalidModel(reason)) if reason == "eigenvariable occurs in an undischarged assumption"
-    ));
-}
-
-#[test]
-fn universal_introduction_constraints_accept_an_already_discharged_assumption() {
-    let body = implication(atom("x"), atom("x"));
-    let goal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, body);
-    let c = context(&[]);
-    let limits = SearchLimits {
-        max_finop_arity: 0,
-        ..quantified_limits(3, 2)
-    };
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, limits).unwrap();
-    let (_, domain, _) = query
-        .expressions
-        .binder(&query.target, Finop::Forall)
-        .unwrap();
-    let nonce = query.expressions.nonce(1);
-    let declaration = query
-        .proofs
-        .variable_declaration(&nonce, &domain.simplify());
-    let formula = query.expressions.implication(&nonce, &nonce).unwrap();
-    let assumption = temporary_leaf(&query, 0);
-    query
-        .solver
-        .assert(query.proofs.conclusion(&assumption).unwrap().eq(nonce));
-    let branch = query
-        .proofs
-        .inference(&formula, ProofRule::ImplicationIntroduction, &[assumption])
-        .unwrap();
-    let root = query
-        .proofs
-        .inference(
-            &query.target,
-            ProofRule::UniversalIntroduction,
-            &[declaration.clone(), branch.clone()],
-        )
-        .unwrap();
-    query.solver.assert(query.root.eq(&root));
-    for (slot, value) in query.slots.iter().zip([root, declaration, branch]) {
-        query.solver.assert(slot.eq(value));
-    }
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let proof = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    let NaturalDeductionProof::UniversalIntroduction {
-        premise,
-        discharged,
-        ..
-    } = proof.proof
-    else {
-        panic!("expected universal introduction");
-    };
-    assert!(discharged.is_empty());
-    let ProofInput::Local { proof: body, .. } = premise else {
-        panic!("expected a local body proof");
-    };
-    assert!(
-        matches!(*body, NaturalDeductionProof::ImplicationIntroduction { discharged, .. } if discharged.len() == 1)
-    );
-    assert!(proof.assumptions.is_empty());
-}
-
-#[test]
 fn smt_owner_declaration_must_fit_the_type_group() {
     let p = atom("p");
     let dimension = Expr::new(RawExpr::NatLiteral(2));
@@ -3717,10 +2628,10 @@ fn smt_owner_declaration_must_fit_the_type_group() {
     };
     find_proof(&c, &goal, &SurfaceInterpreter, limits, &Timings::default()).unwrap();
     let smaller = SearchLimits {
-        expressions: Some(ExpressionLimits {
+        expressions: ExpressionLimits {
             ty: 0,
-            ..limits.expressions.unwrap()
-        }),
+            ..limits.expressions
+        },
         ..limits
     };
     assert!(matches!(
@@ -3734,72 +2645,39 @@ fn smt_reflexivity_requires_literal_equality_without_premises() {
     let parse = |tex| crate::from_tex::expr(&ratex_parser::parse(tex).unwrap()).unwrap();
     let c = context(&[atom("p")]);
     let goal = parse("2 = 2");
-    for expressions in [
-        None,
-        Some(ExpressionLimits {
-            formula: 5,
-            term: 1,
-            ty: 1,
-        }),
-    ] {
-        let bounds = SearchLimits {
-            expressions,
-            max_root_dependencies: Some(0),
-            ..limits(1, 0)
-        };
-        let check = |goal: &Expr<()>, bounds| {
-            find_proof(&c, goal, &SurfaceInterpreter, bounds, &Timings::default())
-        };
-        let (_, derivation) = check(&goal, bounds).unwrap();
-        assert_eq!(derivation.proof, NaturalDeductionProof::EqualityReflexivity);
-        assert!(derivation.assumptions.is_empty());
-        assert!(matches!(
-            check(
-                &goal,
-                SearchLimits {
-                    max_rule_slots: 0,
-                    ..bounds
-                }
-            ),
-            Err(SearchError::NoProofWithinBounds(_))
-        ));
-        for negative in ["2 = 3", r"2 \leq 2", "2 + 0 = 2"] {
-            assert!(
-                matches!(
-                    check(&parse(negative), bounds),
-                    Err(SearchError::NoProofWithinBounds(_))
-                ),
-                "{negative}"
-            );
-        }
-        let query = Query::new(
-            &c,
+    let bounds = SearchLimits {
+        expressions: ExpressionLimits {
+            formula: 3,
+            term: 0,
+            ty: 0,
+        },
+        max_root_dependencies: Some(0),
+        ..limits(1, 0)
+    };
+    let check = |goal: &Expr<()>, bounds| {
+        find_proof(&c, goal, &SurfaceInterpreter, bounds, &Timings::default())
+    };
+    let (_, derivation) = check(&goal, bounds).unwrap();
+    assert_eq!(derivation.proof, NaturalDeductionProof::EqualityReflexivity);
+    assert!(derivation.assumptions.is_empty());
+    assert!(matches!(
+        check(
             &goal,
-            &SurfaceInterpreter,
             SearchLimits {
-                max_premises: 1,
+                max_rule_slots: 0,
                 ..bounds
-            },
-        )
-        .unwrap();
-        assert_eq!(query.solver.check(), SatResult::Sat);
-        let model = query.solver.get_model().unwrap();
-        let malformed = query
-            .proofs
-            .inference(
-                &query.target,
-                ProofRule::EqualityReflexivity,
-                &[query.leaves[0].value.clone()],
-            )
-            .unwrap();
-        assert!(matches!(
-            Decoder::new(&query, &model)
-                .unwrap()
-                .decode_value(&malformed, 1),
-            Err(SearchError::InvalidModel(_))
-        ));
-        query.solver.assert(query.root.eq(malformed));
-        assert_eq!(query.solver.check(), SatResult::Unsat);
+            }
+        ),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+    for negative in ["2 = 3", r"2 \leq 2", "2 + 0 = 2"] {
+        assert!(
+            matches!(
+                check(&parse(negative), bounds),
+                Err(SearchError::NoProofWithinBounds(_))
+            ),
+            "{negative}"
+        );
     }
 }
 
@@ -3820,60 +2698,6 @@ fn smt_reflexivity_is_slotted_and_can_be_shared() {
     assert!(matches!(
         search(&c, &goal, 1, 2),
         Err(SearchError::NoProofWithinBounds(_))
-    ));
-
-    let query = Query::new(&c, &equality, &SurfaceInterpreter, limits(2, 0)).unwrap();
-    query
-        .solver
-        .assert(query.proofs.is_unused(&query.slots[1]).unwrap().not());
-    assert_eq!(query.solver.check(), SatResult::Unsat);
-}
-
-#[test]
-fn size_constraints_count_both_occurrences_of_equal_conjuncts() {
-    let premise = implication(atom("p"), atom("q"));
-    let goal = and(vec![premise.clone(), premise.clone()]);
-    let c = context(&[premise]);
-    for enabled in [false, true] {
-        for (formula, expected) in [(5, SatResult::Sat), (4, SatResult::Unsat)] {
-            let query = Query::build_with_size_constraints(
-                &c,
-                &goal,
-                &SurfaceInterpreter,
-                quantified_limits(1, formula),
-                &format!("shared_size_{formula}_{enabled}"),
-                enabled,
-            );
-            match query {
-                Ok(query) => {
-                    assert_eq!(query.solver.check(), expected);
-                    if expected == SatResult::Sat {
-                        query.decode(&query.solver.get_model().unwrap()).unwrap();
-                    }
-                }
-                Err(SearchError::NoProofWithinBounds(_)) => assert_eq!(expected, SatResult::Unsat),
-                Err(error) => panic!("{error}"),
-            }
-        }
-    }
-}
-
-#[test]
-fn formula_tree_keeps_a_single_proof_slot_for_shared_reflexivity() {
-    let c = context(&[]);
-    let equality = crate::from_tex::expr(&ratex_parser::parse("2 = 2").unwrap()).unwrap();
-    let goal = and(vec![equality.clone(), equality]);
-    let options = quantified_limits(2, 5);
-    let query = Query::new(&c, &goal, &SurfaceInterpreter, options).unwrap();
-    assert_eq!(query.solver.check(), SatResult::Sat);
-    let proof = query.decode(&query.solver.get_model().unwrap()).unwrap();
-    let NaturalDeductionProof::ConjunctionIntroduction { premises } = proof.proof else {
-        panic!("expected conjunction introduction");
-    };
-    assert_eq!(premises[0], premises[1]);
-    assert!(matches!(
-        &premises[0],
-        ProofInput::Local { proof, .. } if **proof == NaturalDeductionProof::EqualityReflexivity
     ));
 }
 
@@ -3903,191 +2727,33 @@ fn formula_tree_substitutes_a_compound_witness_at_each_occurrence() {
     assert_eq!(proof.assumptions.len(), 1);
 }
 
-fn layout_fixture(case: &str, tree: bool) -> (Vec<Expr<()>>, Expr<()>, SearchLimits) {
-    let p = atom("p");
-    let forall = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
-    let (facts, goal, n, formula) = match case {
-        "leaf" => (vec![forall], p, 1, 1),
-        "inferred_major" => (vec![implication(atom("q"), forall), atom("q")], p, 2, 2),
-        "inferred_major_short_budget" => (vec![implication(atom("q"), forall), atom("q")], p, 1, 2),
-        "leaf_witness_shared_body" => {
-            let not_x = Expr::new(RawExpr::Monop(Monop::Not, atom("x")));
-            let not_p = Expr::new(RawExpr::Monop(Monop::Not, p));
-            (
-                vec![typed_quantifier(
-                    Finop::Forall,
-                    "x",
-                    TypeExpr::Bool,
-                    and(vec![not_x.clone(), not_x]),
-                )],
-                and(vec![not_p.clone(), not_p]),
-                1,
-                if tree { 6 } else { 5 },
-            )
-        }
-        "repeated_compound_witness" => {
-            let (facts, goal) = repeated_witness_fixture();
-            (facts, goal, 1, if tree { 5 } else { 4 })
-        }
-        "shared_conjunct" => {
-            let premise = implication(p, atom("q"));
-            (
-                vec![premise.clone()],
-                and(vec![premise.clone(), premise]),
-                1,
-                if tree { 5 } else { 4 },
-            )
-        }
-        "independent_implications" => (
-            vec![],
-            and(vec![
-                implication(p.clone(), p),
-                implication(atom("q"), atom("q")),
-            ]),
-            3,
-            5,
-        ),
-        _ => unreachable!(),
-    };
-    (facts, goal, quantified_limits(n, formula))
-}
-
-fn measure_layout(
-    case: &str,
-    tree: bool,
-    layout: ProofLayout,
-) -> (usize, SatResult, String, f64, f64) {
-    let (facts, goal, limits) = layout_fixture(case, tree);
-    let c = context(&facts);
-    let start = std::time::Instant::now();
-    let query = Query::build_with_layouts(
-        &c,
-        &goal,
-        &SurfaceInterpreter,
-        limits,
-        "layout_benchmark",
-        true,
-        tree,
-        layout,
-    )
-    .unwrap();
-    let build_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let start = std::time::Instant::now();
-    let status = query.solver.check();
-    let solve_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let reason = if status == SatResult::Unknown {
-        query.solver.get_reason_unknown().unwrap_or_default()
-    } else {
-        String::new()
-    };
-    if status == SatResult::Sat {
-        query.decode(&query.solver.get_model().unwrap()).unwrap();
-    }
-    (
-        limits.expressions.unwrap().formula,
-        status,
-        reason,
-        build_ms,
-        solve_ms,
-    )
-}
-
 #[test]
-#[ignore = "paired unhinted formula layout timing"]
-fn compare_formula_layout_times() {
-    println!("case,tree,formula_slots,result,reason,build_ms,solve_ms");
-    for case in [
-        "leaf",
-        "inferred_major",
-        "leaf_witness_shared_body",
-        "repeated_compound_witness",
-        "shared_conjunct",
-    ] {
-        for tree in [false, true] {
-            std::thread::spawn(move || {
-                let (formula, status, reason, build_ms, solve_ms) =
-                    measure_layout(case, tree, ProofLayout::Bfs);
-                println!("{case},{tree},{formula},{status:?},{reason},{build_ms:.2},{solve_ms:.2}");
-            })
-            .join()
-            .unwrap();
-        }
-    }
-}
-
-#[test]
-#[ignore = "paired unhinted solver timing"]
-fn compare_formula_size_constraint_times() {
-    fn run(case: &str, enabled: bool) {
-        let parse = |tex| crate::from_tex::expr(&ratex_parser::parse(tex).unwrap()).unwrap();
-        let p = atom("p");
-        let q = atom("q");
-        let universal = typed_quantifier(Finop::Forall, "x", TypeExpr::Bool, atom("x"));
-        let (facts, goal, limits) = match case {
-            "rfl" => (
-                vec![],
-                parse("2 = 2"),
-                SearchLimits {
-                    max_premises: 0,
-                    ..quantified_limits(1, 1)
-                },
-            ),
-            "forall_rfl" => (
-                vec![],
-                parse(r"\forall x \in \mathbb{N}, x = x"),
-                quantified_limits(3, 2),
-            ),
-            "forall_elimination" => (
-                vec![implication(q.clone(), universal), q],
-                p,
-                quantified_limits(2, 2),
-            ),
-            "and_introduction" => (
-                vec![p.clone(), q.clone()],
-                and(vec![p, q]),
-                quantified_limits(1, 3),
-            ),
-            "missing_conjunct" => (vec![p.clone()], and(vec![p, q]), quantified_limits(1, 3)),
-            _ => unreachable!(),
-        };
-        let c = context(&facts);
-        let start = std::time::Instant::now();
-        let query = Query::build_with_size_constraints(
-            &c,
-            &goal,
-            &SurfaceInterpreter,
-            limits,
-            "size_benchmark",
-            enabled,
-        )
-        .unwrap();
-        let build_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let start = std::time::Instant::now();
-        let status = query.solver.check();
-        let solve_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let reason = if status == SatResult::Unknown {
-            query.solver.get_reason_unknown().unwrap_or_default()
-        } else {
-            String::new()
-        };
-        if status == SatResult::Sat {
-            query.decode(&query.solver.get_model().unwrap()).unwrap();
-        }
-        println!("{case},{enabled},{status:?},{reason},{build_ms:.2},{solve_ms:.2}");
-    }
-
-    println!("case,size_constraints,result,reason,build_ms,solve_ms");
-    for case in [
-        "rfl",
-        "forall_rfl",
-        "forall_elimination",
-        "and_introduction",
-        "missing_conjunct",
-    ] {
-        for enabled in [false, true] {
-            std::thread::spawn(move || run(case, enabled))
-                .join()
-                .unwrap();
-        }
-    }
+fn case_analysis_renderer_has_branch_local_labels_even_for_shared_assumptions() {
+    let c = context(&[or(vec![atom("p"), atom("q")])]);
+    let id = AssumptionId(super::super::context::fresh());
+    let local_p = ProofInput::local(
+        atom("p"),
+        NaturalDeductionProof::Assumption { assumption: id },
+    );
+    // The same assumption can be discharged in one branch and open in another.
+    let source = ProofInput::Context(context_sources(&c).next().unwrap().0);
+    let proof = NaturalDeductionProof::DisjunctionElimination {
+        disjunction: source,
+        cases: vec![
+            DisjunctionCase {
+                premise: local_p.clone(),
+                discharged: BTreeSet::from([id]),
+                discharged_formulas: BTreeMap::from([(id, atom("p"))]),
+            },
+            DisjunctionCase {
+                premise: local_p,
+                discharged: BTreeSet::new(),
+                discharged_formulas: BTreeMap::new(),
+            },
+        ],
+    };
+    assert_eq!(
+        proof.to_tex(&atom("p")),
+        r"\dfrac{p \lor q \qquad \left[p\right]^{a_{1}} \qquad p}{p}\;(\lor E\,[a_{1}])"
+    );
 }

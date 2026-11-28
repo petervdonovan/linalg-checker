@@ -11,10 +11,6 @@ impl ExprDatatype {
         Self::build(namespace, Some(arity), true)
     }
 
-    pub(crate) fn is_scoped(&self) -> bool {
-        self.scoped
-    }
-
     pub(crate) fn register_nonces(&mut self, count: usize) {
         let mut used: BTreeSet<_> = self.variables.ids.keys().cloned().collect();
         let mut index = 1;

@@ -87,12 +87,7 @@ impl<'a> SatQuery<'a> {
         interpreter: &impl FormulaInterpreter,
         limits: SearchLimits,
     ) -> Result<Self, SearchError> {
-        let cap = limits
-            .expressions
-            .ok_or(SearchError::InvalidOptions(
-                "propositional SAT requires an expression bound",
-            ))?
-            .formula;
+        let cap = limits.expressions.formula;
         if limits.timeout_ms == Some(0) {
             return Err(SearchError::InvalidOptions("timeout must be positive"));
         }
@@ -106,7 +101,7 @@ impl<'a> SatQuery<'a> {
             .check(context, goal)
             .map_err(SearchError::InvalidConclusion)?;
         let n = limits.max_rule_slots;
-        let bounds = limits.expressions.unwrap();
+        let bounds = limits.expressions;
         let mut codec = ExprDatatype::scoped(
             &Bool::fresh_const("sat_syntax").to_string(),
             limits.max_finop_arity,
@@ -519,8 +514,7 @@ impl<'a> SatQuery<'a> {
 
 /// Bounded Boolean proof search including typed binder rules and equality reflexivity.
 /// Unsupported inputs, including natural literals above three, are encoding errors.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn find_proof(
+pub fn find_proof(
     context: &ProofContext,
     goal: &Expr<()>,
     interpreter: &impl FormulaInterpreter,
@@ -700,6 +694,29 @@ impl SatQuery<'_> {
         let mut ids: BTreeMap<usize, AssumptionId> =
             self.ambient.iter().copied().enumerate().collect();
         let owners = self.decode_owners(model)?;
+        // Recheck generated formulas in the ambient environment extended with the
+        // model's local declarations. The public context is never modified.
+        let mut types = self.context.types.clone();
+        for (decl, owner) in owners.iter().enumerate() {
+            if let Some((i, rule)) = owner {
+                let nonce = if *rule == UniversalIntroduction {
+                    decl
+                } else {
+                    *i
+                };
+                let domain = self.slots[decl].ty.read(model, &self.syntax, &self.codec)?;
+                types.types.insert(
+                    self.codec.nonce_name(nonce)?.clone(),
+                    self.codec.surface_type(&domain)?,
+                );
+            }
+        }
+        let check_formula = |formula: &Expr<()>| {
+            crate::type_resolver::analyze_formula(&types, formula)
+                .map(|_| ())
+                .map_err(|e| invalid(&format!("ill-typed proof formula: {e}")))
+        };
+
         let mut judgment_variables = BTreeSet::new();
         let evidence = |position: Position,
                         derived: &[Option<Evidence>],
@@ -731,6 +748,7 @@ impl SatQuery<'_> {
                             )
                         }
                     } else {
+                        check_formula(&meaning)?;
                         let a = *leaf.dependencies.first().unwrap();
                         let id = *ids
                             .entry(a)
@@ -777,6 +795,7 @@ impl SatQuery<'_> {
             }
             let raw = slot.output.read(model, &self.syntax, &self.codec)?;
             let conclusion = self.codec.surface(&raw)?;
+            check_formula(&conclusion)?;
             let rule = slot
                 .rules
                 .iter()
