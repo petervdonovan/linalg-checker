@@ -303,8 +303,12 @@ fn bounds_preserve_nary_structure_and_allow_explicit_elimination() {
         Err(SearchError::NoProofWithinBounds(_))
     ));
     let c = context(&[and(vec![atom("p"), atom("q")])]);
+    // With spare slots the solver can wrap elimination in another valid inference.
+    let p = atom("p");
+    let derivation = search(&c, &p, 3, 3).unwrap().1;
+    assert_eq!(replay(&c, &derivation.proof, &p), derivation.assumptions);
     assert!(matches!(
-        search(&c, &atom("p"), 3, 3).unwrap().1.proof,
+        search(&c, &p, 1, 3).unwrap().1.proof,
         NaturalDeductionProof::ConjunctionElimination { .. }
     ));
     // A whole contextual formula needs no construction capacity.
@@ -834,7 +838,9 @@ fn small_generated_queries_match_independent_search_dependencies_and_replay() {
                                 );
                                 failures += 1;
                             }
-                            Err(e) => panic!("unexpected search error: {e}"),
+                            Err(e) => panic!(
+                                "unexpected search error for {facts:?}, {goal:?}, {n}, {capacity}, {bound:?}: {e}"
+                            ),
                         }
                     }
                 }

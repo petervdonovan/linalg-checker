@@ -192,6 +192,19 @@ impl<'a> SatQuery<'a> {
         let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
         codec.register_nonces(n);
         let syntax = Syntax::new(&codec, cap.max(bounds.ty).max(bounds.term), n);
+        // Syntax distinguishes Expr from Type; logical positions also require
+        // a Boolean value. Bound variables and nonces get their types in scope.
+        let mut non_boolean = Vec::new();
+        for (i, (kind, value)) in syntax.leaves.iter().enumerate() {
+            if *kind == Kind::Expr && !syntax.bound.contains(&i) && !syntax.nonce.contains(&i) {
+                use crate::type_resolver::{MaybeTyped, analyze_expression};
+                if let Ok(typed) = analyze_expression(&context.types, &codec.surface(value)?)
+                    && typed.meta.get_type().is_ok_and(|ty| ty != TypeExpr::Bool)
+                {
+                    non_boolean.push(i + 1);
+                }
+            }
+        }
         let ground = |v: &Datatype| Tree::ground(v, &codec, &syntax, cap);
         let target = ground(&target_value)?;
         let mut assumptions = assumption_values
@@ -232,6 +245,7 @@ impl<'a> SatQuery<'a> {
                 Kind::Expr,
                 shortcuts,
             );
+            formula.require_formula_leaves(&syntax, &non_boolean, &solver);
             inputs.push(Input {
                 formula: Some(formula.clone()),
                 premise: None,
@@ -267,6 +281,7 @@ impl<'a> SatQuery<'a> {
                     Kind::Expr,
                     shortcuts,
                 );
+                output.require_formula_leaves(&syntax, &non_boolean, &solver);
                 let (ty, _) = Tree::symbolic(
                     &solver,
                     &Bool::or(&[case.clone(), variable.clone()]),

@@ -1,4 +1,4 @@
-//! Canonical BFS occurrence records. Label zero denotes a compound occurrence and
+//! Canonical preorder occurrence records. Label zero denotes a compound occurrence and
 //! the other one-hot tags denote leaves. Two additional bits carry a natural literal.
 //! An absent field has all bits false.
 use super::*;
@@ -10,7 +10,70 @@ struct Row {
     tag: Vec<Bool>,
     fields: Vec<Label>,
 }
-pub(super) type Edges = Vec<Vec<Vec<Bool>>>;
+type Edges = Vec<Vec<Vec<Bool>>>;
+
+// Little-endian Boolean indices keep the entire query in the SAT fragment.
+type Index = Vec<Bool>;
+pub(super) struct Layout {
+    edges: Edges,
+    ends: Vec<Index>,
+    root_fields: Vec<(Index, Index)>,
+    depths: Vec<Vec<Vec<Bool>>>,
+}
+
+fn index(value: usize, width: usize) -> Index {
+    (0..width)
+        .map(|b| Bool::from_bool(value & (1 << b) != 0))
+        .collect()
+}
+
+fn at(bits: &[Bool], value: usize) -> Bool {
+    Bool::and(
+        &bits
+            .iter()
+            .enumerate()
+            .map(|(b, bit)| {
+                if value & (1 << b) == 0 {
+                    bit.not()
+                } else {
+                    bit.clone()
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+// Strict comparison with a host constant.
+fn after(bits: &[Bool], value: usize) -> Bool {
+    let mut greater = Bool::from_bool(false);
+    for (b, bit) in bits.iter().enumerate() {
+        greater = if value & (1 << b) == 0 {
+            Bool::or(&[bit.clone(), greater])
+        } else {
+            Bool::and(&[bit.clone(), greater])
+        };
+    }
+    greater
+}
+
+fn select_label(test: &Bool, yes: &Label, no: &Label) -> Label {
+    yes.iter().zip(no).map(|(a, b)| test.ite(a, b)).collect()
+}
+
+fn select_row(test: &Bool, yes: &Row, no: &Row) -> Row {
+    if let Some(t) = test.as_bool() {
+        return if t { yes } else { no }.clone();
+    }
+    Row {
+        tag: select_label(test, &yes.tag, &no.tag),
+        fields: yes
+            .fields
+            .iter()
+            .zip(&no.fields)
+            .map(|(a, b)| select_label(test, a, b))
+            .collect(),
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) enum Connective {
     Imp,
@@ -104,15 +167,14 @@ impl Tree {
         s: &Syntax,
         cap: usize,
     ) -> Result<Option<Self>, SearchError> {
-        let mut pending = std::collections::VecDeque::new();
-        fn field(
-            v: &Datatype,
-            c: &ExprDatatype,
-            s: &Syntax,
-            pending: &mut std::collections::VecDeque<(Option<usize>, Vec<Datatype>)>,
-        ) -> Result<Label, SearchError> {
-            let mut out = label(s.leaves.len() + 2, None);
-            match s.split(c, v)? {
+        let empty_label = || label(s.leaves.len() + 2, None);
+        let mut root = empty_label();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut pending: Vec<(Datatype, Option<(usize, usize)>)> = vec![(v.clone(), None)];
+        let mut fits = true;
+        while let Some((value, parent)) = pending.pop() {
+            let mut out = empty_label();
+            match s.split(c, &value)? {
                 Part::Leaf(i, n) => {
                     out[i + 1] = Bool::from_bool(true);
                     let end = out.len();
@@ -120,28 +182,31 @@ impl Tree {
                         out[end - 2 + b] = Bool::from_bool(n & (1 << b) != 0);
                     }
                 }
-                Part::Compound(h, args) => {
+                Part::Compound(head, args) => {
                     out[0] = Bool::from_bool(true);
-                    pending.push_back((h, args));
+                    let i = rows.len();
+                    fits &= i < cap && head.is_some();
+                    if fits {
+                        rows.push(Row {
+                            tag: label(s.heads.len() - 1, head),
+                            fields: vec![empty_label(); s.width],
+                        });
+                    }
+                    // Visit even over-budget children to diagnose unsupported syntax.
+                    pending.extend(
+                        args.into_iter()
+                            .enumerate()
+                            .rev()
+                            .map(|(p, child)| (child, Some((i, p)))),
+                    );
                 }
             }
-            Ok(out)
-        }
-        let root = field(v, c, s, &mut pending)?;
-        let mut rows = Vec::new();
-        let mut fits = true;
-        while let Some((head, args)) = pending.pop_front() {
-            let mut fields = args
-                .iter()
-                .map(|v| field(v, c, s, &mut pending))
-                .collect::<Result<Vec<_>, _>>()?;
-            fits &= head.is_some() && rows.len() < cap;
             if fits {
-                fields.resize_with(s.width, || label(s.leaves.len() + 2, None));
-                rows.push(Row {
-                    tag: label(s.heads.len() - 1, head),
-                    fields,
-                });
+                if let Some((i, p)) = parent {
+                    rows[i].fields[p] = out;
+                } else {
+                    root = out;
+                }
             }
         }
         if !fits {
@@ -154,32 +219,54 @@ impl Tree {
         Ok(Some(Self { root, rows }))
     }
 
-    /// BFS destinations depend only on the root and the compound-field bits.
-    /// Routed copies can use these gates without reasserting source validity.
-    fn topology(&self, mut before_field: impl FnMut(&[Bool])) -> (Vec<Bool>, Edges) {
+    // A field consumes its child's entire interval. Child ends are available
+    // when visiting rows in reverse; C+1 is an absorbing overflow sentinel.
+    fn layout(&self) -> Layout {
         let cap = self.capacity();
-        let mut assigned = vec![Bool::from_bool(false); cap];
-        if let Some(first) = assigned.first_mut() {
-            *first = self.root[0].clone();
-        }
-        let mut active = Vec::with_capacity(cap);
-        let mut edges = Vec::with_capacity(cap);
-        for (i, row) in self.rows.iter().enumerate() {
-            active.push(assigned[i].clone());
-            let mut fields = Vec::with_capacity(row.fields.len());
-            for field in &row.fields {
-                before_field(&assigned);
-                let mut targets = vec![Bool::from_bool(false); cap];
-                for j in (i + 1..cap).rev() {
-                    targets[j] =
-                        Bool::and(&[field[0].clone(), assigned[j - 1].clone(), assigned[j].not()]);
-                    assigned[j] = Bool::or(&[assigned[j].clone(), targets[j].clone()]);
+        let width = (cap + 1).ilog2() as usize + 1;
+        let overflow = cap + 1;
+        let mut ends: Vec<Index> = vec![Vec::new(); cap];
+        let mut edges = vec![Vec::new(); cap];
+        let mut root_fields = Vec::new();
+        for i in (0..cap).rev() {
+            let mut cursor = index(i + 1, width);
+            for field in &self.rows[i].fields {
+                let starts: Vec<_> = (i + 1..cap).map(|j| at(&cursor, j)).collect();
+                let invalid = after(&cursor, cap - 1);
+                let child_end: Index = (0..width)
+                    .map(|b| {
+                        let mut choices: Vec<_> = starts
+                            .iter()
+                            .zip(&ends[i + 1..])
+                            .map(|(hit, end)| Bool::and(&[hit.clone(), end[b].clone()]))
+                            .collect();
+                        if overflow & (1 << b) != 0 {
+                            choices.push(invalid.clone());
+                        }
+                        Bool::or(&choices)
+                    })
+                    .collect();
+                let next = select_label(&field[0], &child_end, &cursor);
+                if i == 0 {
+                    root_fields.push((cursor.clone(), next.clone()));
                 }
-                fields.push(targets);
+                let mut targets = vec![Bool::from_bool(false); i + 1];
+                targets.extend(
+                    starts
+                        .into_iter()
+                        .map(|hit| Bool::and(&[field[0].clone(), hit])),
+                );
+                edges[i].push(targets);
+                cursor = next;
             }
-            edges.push(fields);
+            ends[i] = cursor;
         }
-        (active, edges)
+        Layout {
+            ends,
+            edges,
+            root_fields,
+            depths: Vec::new(),
+        }
     }
     pub(super) fn symbolic(
         solver: &Solver,
@@ -188,7 +275,7 @@ impl Tree {
         cap: usize,
         kind: Kind,
         shortcuts: bool,
-    ) -> (Self, Edges) {
+    ) -> (Self, Layout) {
         let tree = Self::record(s, cap);
         let tags = |field: &Label| field[..=s.leaves.len()].to_vec();
         let valid_payload = |field: &Label| {
@@ -223,12 +310,14 @@ impl Tree {
                 solver.assert(tree.root[i + 1].not());
             }
         }
-        let mut history = Vec::new();
-        let (active, edges) = tree.topology(|assigned| {
-            if shortcuts {
-                propagation::record_discovery(&mut history, assigned, solver);
-            }
-        });
+        let mut layout = tree.layout();
+        let active: Vec<_> = (0..cap)
+            .map(|i| Bool::and(&[tree.root[0].clone(), after(&layout.ends[0], i)]))
+            .collect();
+        if cap > 0 {
+            solver.assert(tree.root[0].implies(after(&layout.ends[0], cap).not()));
+        }
+        let edges = &layout.edges;
         if shortcuts {
             propagation::active_shortcuts(&active, solver);
         }
@@ -291,18 +380,18 @@ impl Tree {
                 solver.assert(field[0].implies(Bool::or(&edges[i][p])));
             }
         }
-        let depths = tree.depths(s, &edges);
+        layout.depths = tree.depths(s, edges);
         for k in s.bound.clone() {
             solver.assert(tree.root[k + 1].not());
         }
-        for (row, fields) in tree.rows.iter().zip(depths) {
+        for (row, fields) in tree.rows.iter().zip(&layout.depths) {
             for (field, depth) in row.fields.iter().zip(fields) {
                 for (idx, k) in s.bound.clone().enumerate() {
                     solver.assert(field[k + 1].implies(Bool::or(&depth[idx + 1..])));
                 }
             }
         }
-        (tree, edges)
+        (tree, layout)
     }
     fn depths(&self, s: &Syntax, edges: &Edges) -> Vec<Vec<Vec<Bool>>> {
         let count = s.bound.len() + 1;
@@ -350,17 +439,11 @@ impl Tree {
         depths
     }
     #[cfg(test)]
-    pub(super) fn opened_body(
-        &self,
-        s: &Syntax,
-        edges: &Edges,
-        nonce: &[Bool],
-        solver: &Solver,
-    ) -> Self {
-        let root = Self::nonce_label(s, nonce);
-        self.open_operand(s, edges, &Bool::or(nonce), &root, solver)
+    pub(super) fn opened_body(&self, s: &Syntax, layout: &Layout, nonce: &[Bool]) -> Self {
+        self.opening_fields(s, layout, &Bool::or(nonce), &Self::nonce_label(s, nonce))
+            .0
+            .operand(1, layout)
     }
-
     fn nonce_label(s: &Syntax, nonce: &[Bool]) -> Label {
         let mut root = label(s.leaves.len() + 2, None);
         for (i, b) in s.nonce.clone().zip(nonce) {
@@ -377,16 +460,17 @@ impl Tree {
     }
 
     /// Depths include the outer quantifier, so index d is replaced at depth d+1.
-    pub(super) fn open_operand(
+    pub(super) fn opening_fields(
         &self,
         s: &Syntax,
-        edges: &Edges,
+        layout: &Layout,
         enabled: &Bool,
         replacement: &Label,
-        solver: &Solver,
-    ) -> Self {
+    ) -> (Self, Vec<Vec<Bool>>) {
+        let mut sites = Vec::new();
         let mut transformed = self.clone();
-        for (row, fields) in transformed.rows.iter_mut().zip(self.depths(s, edges)) {
+        for (row, fields) in transformed.rows.iter_mut().zip(&layout.depths) {
+            let mut row_sites = Vec::new();
             for (field, depth) in row.fields.iter_mut().zip(fields) {
                 let original = field.clone();
                 let mut replace = Vec::new();
@@ -404,125 +488,124 @@ impl Tree {
                     field[k + 1] = enabled.ite(&Bool::or(&[keep, decrement]), &original[k + 1]);
                 }
                 let insert = Bool::and(&[enabled.clone(), Bool::or(&replace)]);
+                row_sites.push(insert.clone());
                 for (bit, new) in field.iter_mut().zip(replacement) {
                     *bit = insert.ite(new, &*bit);
                 }
             }
+            sites.push(row_sites);
         }
-        transformed.operand(1, edges, solver)
+        (transformed, sites)
     }
-    /// A compound insertion appears as an impossible (all-true) field in both
-    /// aligned outer trees. The original source edges still describe the body.
     pub(super) fn replacement_label(
         &self,
         s: &Syntax,
         owner_nonce: &[Bool],
         instantiates: &Bool,
     ) -> Label {
-        Self::nonce_label(s, owner_nonce)
-            .iter()
-            .zip(&self.root)
-            .map(|(owner, bit)| {
-                instantiates.ite(&Bool::or(&[self.root[0].clone(), bit.clone()]), owner)
-            })
-            .collect()
+        select_label(instantiates, &self.root, &Self::nonce_label(s, owner_nonce))
     }
 
     pub(super) fn compound(&self) -> &Bool {
         &self.root[0]
     }
 
-    /// Grid entry (i,j) compares replacement row i with result row j. The
-    /// first child lookup is shared across all result parents at that position.
-    fn subtree_matches(&self, edges: &Edges, result: &Tree, result_edges: &Edges) -> Vec<Bool> {
-        let mut grid: Vec<Vec<Bool>> = vec![Vec::new(); self.rows.len()];
-        for i in (0..self.rows.len()).rev() {
-            let row = &self.rows[i];
-            let lookup: Vec<Vec<_>> = edges[i]
-                .iter()
-                .map(|targets| {
-                    (0..result.rows.len())
-                        .map(|l| {
-                            Bool::or(
-                                &(i + 1..self.rows.len())
-                                    .map(|k| Bool::and(&[targets[k].clone(), grid[k][l].clone()]))
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                        .collect()
+    // Each candidate has a fixed base j. Equality of the interval length
+    // and of all active term rows determines the entire replacement subtree.
+    fn replacement_matches(&self, result: &Tree, layout: &Layout) -> Vec<Bool> {
+        (0..result.capacity())
+            .map(|j| {
+                let mut checks = vec![self.root[0].clone(), Bool::or(&result.rows[j].tag)];
+                for (t, row) in self.rows.iter().enumerate() {
+                    let active = Bool::or(&row.tag);
+                    if let Some(other) = result.rows.get(j + t) {
+                        checks.push(active.eq(after(&layout.ends[j], j + t)));
+                        checks.push(active.implies(same_row(row, other)));
+                    } else {
+                        checks.push(active.not());
+                    }
+                }
+                if j + self.capacity() < result.capacity() {
+                    checks.push(after(&layout.ends[j], j + self.capacity()).not());
+                }
+                Bool::and(&checks)
+            })
+            .collect()
+    }
+
+    // Source edges and substitution sites refer to the original enclosing
+    // binder. Opening changes leaf labels but never the source edge relation.
+    pub(super) fn compound_opening(
+        &self,
+        layout: &Layout,
+        sites: &[Vec<Bool>],
+        term: &Tree,
+        result: &Tree,
+    ) -> Bool {
+        if self.rows.is_empty() {
+            return Bool::from_bool(false);
+        }
+        let dest = result.layout();
+        let matches = term.replacement_matches(result, &dest);
+        let mut grid = vec![Vec::<Bool>::new(); self.capacity()];
+        // Compare a source field with a result field. Ordinary compound fields
+        // descend on both sides. A bound leaf switches to whole-term equality.
+        let field_matches =
+            |i: usize, p: usize, other: &Label, targets: &[Bool], child_matches: &[Bool]| {
+                let lookup = |values: &[Bool]| {
+                    Bool::or(
+                        &targets
+                            .iter()
+                            .zip(values)
+                            .map(|(a, b)| Bool::and(&[a.clone(), b.clone()]))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                sites[i][p].ite(
+                    &lookup(&matches),
+                    &Bool::and(&[
+                        same_label(&self.rows[i].fields[p], other),
+                        // The transformed label may be compound at a substitution site.
+                        self.rows[i].fields[p][0].implies(lookup(child_matches)),
+                    ]),
+                )
+            };
+        let child_matches = |targets: &[Bool], i: usize, grid: &[Vec<Bool>]| {
+            (0..result.capacity())
+                .map(|l| {
+                    Bool::or(
+                        &(i + 1..self.capacity())
+                            .map(|k| Bool::and(&[targets[k].clone(), grid[k][l].clone()]))
+                            .collect::<Vec<_>>(),
+                    )
                 })
+                .collect::<Vec<_>>()
+        };
+        // Row zero is the enclosing quantifier. Only its body participates.
+        for i in (1..self.capacity()).rev() {
+            let children: Vec<_> = layout.edges[i]
+                .iter()
+                .map(|targets| child_matches(targets, i, &grid))
                 .collect();
             grid[i] = result
                 .rows
                 .iter()
                 .enumerate()
-                .map(|(j, other)| {
-                    let mut checks = vec![Bool::or(&row.tag), same_row(row, other)];
-                    for (p, field) in row.fields.iter().enumerate() {
-                        let children = Bool::or(
-                            &(j + 1..result.rows.len())
-                                .map(|l| {
-                                    Bool::and(&[
-                                        result_edges[j][p][l].clone(),
-                                        lookup[p][l].clone(),
-                                    ])
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                        checks.push(field[0].implies(children));
+                .map(|(j, row)| {
+                    let mut checks = vec![same_label(&self.rows[i].tag, &row.tag)];
+                    for (p, other) in row.fields.iter().enumerate() {
+                        checks.push(field_matches(i, p, other, &dest.edges[j][p], &children[p]));
                     }
                     Bool::and(&checks)
                 })
                 .collect();
         }
-        grid.into_iter().next().unwrap_or_default()
-    }
-
-    /// Replace each selected occurrence of the entire term by the marker used
-    /// by open_operand. Alignment with the source fixes precisely which
-    /// occurrences are insertion sites (an equal subtree may occur elsewhere).
-    pub(super) fn outer_result(&self, term: &Tree, solver: &Solver) -> Self {
-        let (_, edges) = self.topology(|_| {});
-        let matches = term.subtree_matches(&term.topology(|_| {}).1, self, &edges);
-        if matches.is_empty() {
-            return self.clone();
+        let children = child_matches(&layout.edges[0][1], 0, &grid);
+        let mut root_target = vec![Bool::from_bool(false); result.capacity()];
+        if let Some(first) = root_target.first_mut() {
+            *first = result.root[0].clone();
         }
-        let sites: Vec<_> = matches
-            .iter()
-            .map(|equal| {
-                let site = Bool::fresh_const("inserted_term");
-                solver.assert(site.implies(Bool::and(&[term.root[0].clone(), equal.clone()])));
-                site
-            })
-            .collect();
-        let mut outer = self.clone();
-        let mut incoming = vec![vec![]; sites.len()];
-        incoming[0].push(self.root[0].clone());
-        let mut members = Vec::with_capacity(sites.len());
-        for (i, site) in sites.iter().enumerate() {
-            let reachable = Bool::or(&incoming[i]);
-            solver.assert(site.implies(&reachable));
-            let member = Bool::and(&[reachable, site.not()]);
-            for (p, field) in outer.rows[i].fields.iter_mut().enumerate() {
-                let mut inserted = Vec::new();
-                for j in i + 1..sites.len() {
-                    let edge = &edges[i][p][j];
-                    incoming[j].push(Bool::and(&[member.clone(), edge.clone()]));
-                    inserted.push(Bool::and(&[edge.clone(), sites[j].clone()]));
-                }
-                let mark = Bool::or(&inserted);
-                for bit in field {
-                    *bit = Bool::or(&[mark.clone(), bit.clone()]);
-                }
-            }
-            members.push(member);
-        }
-        let root = self
-            .root
-            .iter()
-            .map(|bit| Bool::or(&[sites[0].clone(), bit.clone()]))
-            .collect();
-        outer.filtered(root, &members, solver)
+        field_matches(0, 1, &result.root, &root_target, &children)
     }
 
     pub(super) fn occurs(&self, s: &Syntax, nonce: usize) -> Bool {
@@ -555,7 +638,7 @@ impl Tree {
         Bool::and(&bits)
     }
 
-    // A routed view is defined by its selected source; it needs no BFS circuitry.
+    // A routed view is defined by its selected source; it needs no topology circuitry.
     pub(super) fn record(s: &Syntax, cap: usize) -> Self {
         Self {
             root: fresh_label(s.leaves.len() + 2),
@@ -591,76 +674,85 @@ impl Tree {
             })
             .unwrap_or_else(|| Bool::from_bool(false))
     }
+    // A generated disjunction may have unconstrained disjuncts. Keep known
+    // non-Boolean leaves out of proposition positions even on unused branches.
+    pub(super) fn require_formula_leaves(
+        &self,
+        s: &Syntax,
+        non_boolean: &[usize],
+        solver: &Solver,
+    ) {
+        let eligible = |field: &Label| {
+            Bool::or(
+                &non_boolean
+                    .iter()
+                    .map(|&i| field[i].clone())
+                    .collect::<Vec<_>>(),
+            )
+            .not()
+        };
+        solver.assert(eligible(&self.root));
+        let logical_heads = [
+            s.connective("Implies", None),
+            s.connective("Finite", Some("And")),
+            s.connective("Finite", Some("Or")),
+            s.connective("Unary", Some("Not")),
+        ];
+        for row in &self.rows {
+            let logical = Bool::or(&logical_heads.map(|h| row.tag[h].clone()));
+            for field in &row.fields {
+                solver.assert(logical.implies(eligible(field)));
+            }
+            let binder = Bool::or(&[
+                row.tag[s.connective("Quantified", Some("Forall"))].clone(),
+                row.tag[s.connective("Quantified", Some("Exists"))].clone(),
+            ]);
+            solver.assert(binder.implies(eligible(&row.fields[1])));
+        }
+    }
     pub(super) fn present(&self) -> Bool {
         Bool::or(&self.root)
     }
     /// Extract a standalone canonical sequence for one immediate operand.
-    pub(super) fn operand(&self, position: usize, edges: &Edges, solver: &Solver) -> Self {
-        let cap = self.rows.len();
-        let atoms = self.root.len() - 1;
-        // These are derived records. The operand root and the membership/count
-        // equations determine every bit, so no second BFS circuit is needed.
-        let root = self
-            .rows
-            .first()
-            .map(|row| row.fields[position].clone())
-            .unwrap_or_else(|| label(atoms, None));
-        let mut members: Vec<Bool> = Vec::with_capacity(cap);
-        for i in 0..cap {
-            let mut incoming = vec![edges[0][position][i].clone()];
-            for (h, member) in members.iter().enumerate() {
-                let child = Bool::or(
-                    &edges[h]
-                        .iter()
-                        .map(|field| field[i].clone())
-                        .collect::<Vec<_>>(),
-                );
-                incoming.push(Bool::and(&[member.clone(), child]));
-            }
-            let member = Bool::or(&incoming);
-            members.push(member);
-        }
-        self.filtered(root, &members, solver)
-    }
-    fn filtered(&self, root: Label, members: &[Bool], solver: &Solver) -> Self {
-        let cap = self.rows.len();
-        let atoms = root.len() - 1;
-        let rows = self
+    pub(super) fn operand(&self, position: usize, layout: &Layout) -> Self {
+        let Some(first) = self.rows.first() else {
+            return Self {
+                root: label(self.root.len() - 1, None),
+                rows: Vec::new(),
+            };
+        };
+        let root = first.fields[position].clone();
+        let (base, end) = &layout.root_fields[position];
+        let empty = Row {
+            tag: label(first.tag.len() - 1, None),
+            fields: vec![label(root.len() - 1, None); first.fields.len()],
+        };
+        // Row zero belongs to the enclosing expression. Shifting rows 1..C
+        // by base-1 avoids a layer of payload muxes when C is a power of two.
+        let mut rows: Vec<_> = self
             .rows
             .iter()
-            .map(|row| Row {
-                tag: (0..row.tag.len())
-                    .map(|_| Bool::fresh_const("aligned_tag"))
-                    .collect(),
-                fields: (0..row.fields.len()).map(|_| fresh_label(atoms)).collect(),
-            })
+            .enumerate()
+            .skip(1)
+            .map(|(i, row)| select_row(&after(end, i), row, &empty))
             .collect();
-        let out = Self { root, rows };
-        let mut count = label(cap, Some(0));
-        for (i, (row, member)) in self.rows.iter().zip(members).enumerate() {
-            for (j, prior) in count.iter().take(i + 1).enumerate() {
-                solver.assert(
-                    Bool::and(&[prior.clone(), member.clone()])
-                        .implies(same_row(row, &out.rows[j])),
-                );
+        if position != 0 {
+            // Subtract one bitwise. The first operand always starts at row 1.
+            let mut borrow = Bool::from_bool(true);
+            for (b, bit) in base.iter().enumerate() {
+                let stride = 1 << b;
+                if stride > rows.len() {
+                    break;
+                }
+                let shift = bit.xor(&borrow);
+                borrow = Bool::and(&[borrow, bit.not()]);
+                rows = (0..rows.len())
+                    .map(|i| select_row(&shift, rows.get(i + stride).unwrap_or(&empty), &rows[i]))
+                    .collect();
             }
-            count = (0..=cap)
-                .map(|j| {
-                    let increment = j
-                        .checked_sub(1)
-                        .map(|k| count[k].clone())
-                        .unwrap_or_else(|| Bool::from_bool(false));
-                    member.ite(&increment, &count[j])
-                })
-                .collect();
         }
-        // count[k] means exactly k members. All rows at or beyond k are absent.
-        let mut absent = Bool::from_bool(false);
-        for (end, row) in count.iter().zip(&out.rows) {
-            absent = Bool::or(&[absent, end.clone()]);
-            solver.assert(absent.implies(row.absent()));
-        }
-        out
+        rows.push(empty);
+        Self { root, rows }
     }
 
     pub(super) fn read(
@@ -669,8 +761,6 @@ impl Tree {
         s: &Syntax,
         c: &ExprDatatype,
     ) -> Result<Datatype, SearchError> {
-        // Reverse BFS consumes the highest-numbered remaining children first.
-        let mut pending = std::collections::VecDeque::new();
         let selected = |bits: &[Bool]| -> Result<Option<usize>, SearchError> {
             let mut picks = bits
                 .iter()
@@ -684,54 +774,55 @@ impl Tree {
                 Ok(first)
             }
         };
-        let resolve = |field: &Label,
-                       pending: &mut std::collections::VecDeque<(Kind, Datatype)>|
-         -> Result<Option<(Kind, Datatype)>, SearchError> {
-            let index = selected(&field[..=s.leaves.len()])?;
+        fn consume(
+            field: &Label,
+            rows: &mut std::slice::Iter<'_, Row>,
+            model: &z3::Model,
+            s: &Syntax,
+            c: &ExprDatatype,
+            selected: &impl Fn(&[Bool]) -> Result<Option<usize>, SearchError>,
+        ) -> Result<Option<(Kind, Datatype)>, SearchError> {
+            let tag = selected(&field[..=s.leaves.len()])?;
             let literal = field[s.leaves.len() + 1..]
                 .iter()
                 .enumerate()
                 .fold(0, |v, (i, b)| v | ((truth(model, b) as u64) << i));
-            if index == Some(s.literal + 1) {
+            if tag == Some(s.literal + 1) {
                 return Ok(Some((Kind::Expr, c.literal(literal))));
             }
             if literal != 0 {
                 return Err(invalid("literal payload on a different constructor"));
             }
-            match index {
-                Some(0) => Ok(Some(
-                    pending
-                        .pop_back()
-                        .ok_or_else(|| invalid("invalid expression edge"))?,
-                )),
-                Some(i) => Ok(Some(s.leaves[i - 1].clone())),
+            match tag {
                 None => Ok(None),
-            }
-        };
-        let mut active = false;
-        for row in self.rows.iter().rev() {
-            let Some(tag) = selected(&row.tag)? else {
-                if active || !truth(model, &row.absent()) {
-                    return Err(invalid("invalid expression padding"));
+                Some(0) => {
+                    let row = rows
+                        .next()
+                        .ok_or_else(|| invalid("missing preorder child"))?;
+                    let tag =
+                        selected(&row.tag)?.ok_or_else(|| invalid("missing expression tag"))?;
+                    let head = &s.heads[tag];
+                    let mut args = Vec::new();
+                    for (p, field) in row.fields.iter().enumerate() {
+                        match consume(field, rows, model, s, c, selected)? {
+                            Some((kind, value))
+                                if p == args.len() && head.fields.get(p) == Some(&kind) =>
+                            {
+                                args.push(value)
+                            }
+                            None if head.variadic || p >= head.fields.len() => (),
+                            _ => return Err(invalid("invalid expression field sort or arity")),
+                        }
+                    }
+                    Ok(Some((head.kind, s.assemble(c, tag, &args)?)))
                 }
-                continue;
-            };
-            active = true;
-            let head = &s.heads[tag];
-            let mut args = Vec::new();
-            for (pos, field) in row.fields.iter().enumerate().rev() {
-                match resolve(field, &mut pending)? {
-                    Some((kind, value)) if head.fields.get(pos) == Some(&kind) => args.push(value),
-                    None if args.is_empty() && (head.variadic || pos >= head.fields.len()) => (),
-                    _ => return Err(invalid("invalid expression field sort or arity")),
-                }
+                Some(i) => Ok(Some(s.leaves[i - 1].clone())),
             }
-            args.reverse();
-            pending.push_front((head.kind, s.assemble(c, tag, &args)?));
         }
-        let (_, root) =
-            resolve(&self.root, &mut pending)?.ok_or_else(|| invalid("missing expression root"))?;
-        if !pending.is_empty() {
+        let mut rows = self.rows.iter();
+        let (_, root) = consume(&self.root, &mut rows, model, s, c, &selected)?
+            .ok_or_else(|| invalid("missing expression root"))?;
+        if rows.any(|row| !truth(model, &row.absent())) {
             return Err(invalid("unreachable expression rows"));
         }
         Ok(root)
@@ -739,48 +830,69 @@ impl Tree {
 }
 
 #[test]
-fn expression_shortcuts_follow_from_baseline_and_use_pre_field_state() {
-    use super::super::tests::{and, atom};
-
+fn preorder_intervals_fix_the_layout_and_bound_operand_alignment() {
+    use super::super::tests::atom;
+    let left = implication(atom("p"), implication(atom("q"), atom("r")));
+    let right = implication(implication(atom("s"), atom("t")), atom("u"));
+    let formula = implication(left.clone(), right.clone());
+    let cap = 6; // Five occurrences followed by padding.
+    let mut codec = ExprDatatype::scoped("preorder", 2);
+    let raw = codec.encode(&formula).unwrap();
+    let syntax = Syntax::new(&codec, cap, 0);
+    let ground = Tree::ground(&raw, &codec, &syntax, cap).unwrap().unwrap();
     let solver = z3::Tactic::new("sat").solver();
-    let mut codec = ExprDatatype::scoped("shortcut_tree", 3);
-    // The two compound fields of the root are separated by an inline leaf.
-    let value = codec
-        .encode(&and(vec![
-            and(vec![atom("p")]),
-            atom("q"),
-            and(vec![atom("r")]),
-        ]))
-        .unwrap();
-    let syntax = Syntax::new(&codec, 4, 0);
-    let expected = Tree::ground(&value, &codec, &syntax, 4).unwrap().unwrap();
-    let (tree, _) = Tree::symbolic(
+    let (tree, layout) = Tree::symbolic(
         &solver,
-        &Bool::fresh_const("enabled"),
+        &Bool::from_bool(true),
         &syntax,
-        4,
+        cap,
         Kind::Expr,
         false,
     );
+    let active: Vec<_> = tree.rows.iter().map(|row| Bool::or(&row.tag)).collect();
     let shortcuts = Solver::new();
-    let mut history = Vec::new();
-    let (active, _) =
-        tree.topology(|assigned| propagation::record_discovery(&mut history, assigned, &shortcuts));
-    assert_eq!(history.len(), tree.capacity() * syntax.width);
     propagation::active_shortcuts(&active, &shortcuts);
-    let clauses = shortcuts.get_assertions();
-    assert!(!clauses.is_empty());
     assert_eq!(
-        solver.check_assumptions(&[Bool::and(&clauses).not()]),
+        solver.check_assumptions(&[Bool::and(&shortcuts.get_assertions()).not()]),
         SatResult::Unsat
     );
 
-    solver.assert(tree.same(&expected));
+    solver.assert(tree.has_tag(&syntax, Connective::Imp));
+    for (p, expr) in [left, right].iter().enumerate() {
+        let raw = codec.encode(expr).unwrap();
+        let expected = Tree::ground(&raw, &codec, &syntax, 2).unwrap().unwrap();
+        solver.assert(tree.operand(p, &layout).same(&expected));
+    }
+    assert_eq!(solver.check(), SatResult::Sat);
+    assert_eq!(
+        tree.read(&solver.get_model().unwrap(), &syntax, &codec)
+            .unwrap(),
+        raw
+    );
+    assert_eq!(
+        solver.check_assumptions(&[tree.same(&ground).not()]),
+        SatResult::Unsat
+    );
+    let mut bfs = ground.clone();
+    bfs.rows.swap(2, 3);
+    assert_eq!(
+        solver.check_assumptions(&[tree.same(&bfs)]),
+        SatResult::Unsat
+    );
+    for (i, end) in [5, 3, 3, 5, 5].into_iter().enumerate() {
+        assert_eq!(
+            solver.check_assumptions(&[at(&layout.ends[i], end).not()]),
+            SatResult::Unsat
+        );
+    }
+
+    // The decoder checks the record independently of the interval gates.
     assert_eq!(solver.check(), SatResult::Sat);
     let model = solver.get_model().unwrap();
-    for (before, count) in history.iter().zip([1, 2, 2, 3]) {
-        for (j, bit) in before.iter().enumerate() {
-            assert_eq!(truth(&model, bit), j < count);
-        }
-    }
+    let mut truncated = ground.clone();
+    truncated.rows.truncate(4);
+    assert!(truncated.read(&model, &syntax, &codec).is_err());
+    let mut trailing = ground;
+    trailing.rows[5] = trailing.rows[4].clone();
+    assert!(trailing.read(&model, &syntax, &codec).is_err());
 }

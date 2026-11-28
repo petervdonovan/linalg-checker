@@ -1,4 +1,4 @@
-//! Shortcuts across aligned intervals of the monotone slot and discovery prefixes.
+//! Shortcuts across aligned intervals of the monotone active-slot prefixes.
 use super::*;
 
 fn aligned_predecessors(end: usize) -> impl Iterator<Item = usize> {
@@ -12,15 +12,6 @@ pub(super) fn active_shortcuts(active: &[Bool], solver: &Solver) {
             solver.assert(later.implies(&active[start]));
         }
     }
-}
-
-pub(super) fn record_discovery(history: &mut Vec<Vec<Bool>>, assigned: &[Bool], solver: &Solver) {
-    for start in aligned_predecessors(history.len()) {
-        for (earlier, later) in history[start].iter().zip(assigned) {
-            solver.assert(earlier.implies(later));
-        }
-    }
-    history.push(assigned.to_vec());
 }
 
 #[test]

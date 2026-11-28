@@ -196,12 +196,7 @@ fn dependent_nested_opening_agrees_with_host() {
     let solver = z3::Tactic::new("sat").solver();
     let (tree, edges) = Tree::symbolic(&solver, &Bool::from_bool(true), &s, 4, Kind::Expr, true);
     solver.assert(tree.same(&Tree::ground(&value, &codec, &s, 4).unwrap().unwrap()));
-    let opened = tree.opened_body(
-        &s,
-        &edges,
-        &[Bool::from_bool(false), Bool::from_bool(true)],
-        &solver,
-    );
+    let opened = tree.opened_body(&s, &edges, &[Bool::from_bool(false), Bool::from_bool(true)]);
     assert_eq!(solver.check(), SatResult::Sat);
     let output = opened
         .read(&solver.get_model().unwrap(), &s, &codec)

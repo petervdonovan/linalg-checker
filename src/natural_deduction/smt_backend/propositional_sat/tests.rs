@@ -40,8 +40,8 @@ fn implication_sat_alignment() {
         true,
     );
     solver.assert(source.same(&ground(&formula)));
-    let a = source.operand(0, &edges, &solver);
-    let b = source.operand(1, &edges, &solver);
+    let a = source.operand(0, &edges);
+    let b = source.operand(1, &edges);
     assert_eq!(solver.check(), SatResult::Sat);
     assert_eq!(
         solver.check_assumptions(&[a.same(&ground(&left)).not()]),
@@ -146,6 +146,7 @@ fn implication_sat_boolean_assertions_and_provenance() {
             | DeclKind::False
             | DeclKind::And
             | DeclKind::Or
+            | DeclKind::Xor
             | DeclKind::Not
             | DeclKind::Eq
             | DeclKind::Ite
@@ -231,10 +232,10 @@ fn direct_operand_records_and_capacity() {
         .unwrap()
         .unwrap();
     for i in 0..2 {
-        let arg = source.operand(i, &edges, &solver);
+        let arg = source.operand(i, &edges);
         solver.assert(arg.same(&operand));
     }
-    let missing = source.operand(2, &edges, &solver);
+    let missing = source.operand(2, &edges);
     assert_eq!(solver.check(), SatResult::Sat);
     assert_eq!(
         solver.check_assumptions(&[missing.present()]),
@@ -422,15 +423,19 @@ fn projection_checks_discarded_intermediate_formulas() {
     let p = atom("p");
     let c = context(std::slice::from_ref(&p));
     for ill_typed in [false, true] {
-        let mut q = SatQuery::build(&c, &p, &SurfaceInterpreter, bounds(3, 2, 2, 2)).unwrap();
+        let mut q = SatQuery::build(&c, &p, &SurfaceInterpreter, bounds(3, 3, 2, 2)).unwrap();
         let left = if ill_typed {
-            Expr::new(RawExpr::NatLiteral(1))
+            Expr::new(RawExpr::Monop(
+                crate::Monop::Neg,
+                Expr::new(RawExpr::NatLiteral(1)),
+            ))
         } else {
             atom("r")
         };
         let introduced = implication(left, p.clone());
         // A proof may generate a predicate using a parameter absent from the
-        // input facts. A numeric antecedent fails independent type checking.
+        // input facts. A compound numeric antecedent exercises replay beyond
+        // the SAT constraints on inline leaves.
         let compound = and(vec![p.clone(), introduced.clone()]);
         for (i, rule, formula) in [
             (0, AndElimination, &p),
@@ -438,7 +443,7 @@ fn projection_checks_discarded_intermediate_formulas() {
             (2, ImplicationIntroduction, &introduced),
         ] {
             let raw = q.codec.encode(formula).unwrap();
-            let tree = Tree::ground(&raw, &q.codec, &q.syntax, 2).unwrap().unwrap();
+            let tree = Tree::ground(&raw, &q.codec, &q.syntax, 3).unwrap().unwrap();
             q.solver.assert(q.slots[i].output.same(&tree));
             q.solver.assert(q.rule(i, rule));
         }
@@ -496,4 +501,32 @@ fn proof_active_shortcuts_follow_from_baseline() {
             .check_assumptions(&[active[0].clone(), active[2].not()]),
         SatResult::Sat
     );
+}
+
+#[test]
+fn generated_disjunction_requires_boolean_literal_operands() {
+    let p = atom("p");
+    let q = atom("q");
+    let context = context(&[p.clone(), q.clone()]);
+    let mut query = SatQuery::build(&context, &q, &SurfaceInterpreter, bounds(2, 1, 2, 3)).unwrap();
+    query.solver.assert(query.rule(0, OrElimination));
+    query.solver.assert(query.rule(1, OrIntroduction));
+    query
+        .solver
+        .assert(&query.routing.picks(Some((0, 0)))[&SourceIndex::Slot(1)]);
+    for (left, expected) in [
+        (p, SatResult::Sat),
+        (Expr::new(RawExpr::NatLiteral(1)), SatResult::Unsat),
+    ] {
+        let expr = query.codec.encode(&or(vec![left, q.clone()])).unwrap();
+        let value = Tree::ground(&expr, &query.codec, &query.syntax, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            query
+                .solver
+                .check_assumptions(&[query.slots[1].output.same(&value)]),
+            expected
+        );
+    }
 }

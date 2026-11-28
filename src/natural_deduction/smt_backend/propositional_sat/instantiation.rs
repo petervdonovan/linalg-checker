@@ -38,7 +38,7 @@ impl SatQuery<'_> {
         i: usize,
         instantiate: &Bool,
         major: &Tree,
-        edges: &tree::Edges,
+        layout: &tree::Layout,
         inputs: &[(Bool, Tree)],
     ) -> Vec<Tree> {
         let solver = &self.solver;
@@ -47,7 +47,7 @@ impl SatQuery<'_> {
         let slot = &self.slots[i];
         if inputs.len() < 2 {
             return (0..arity.max(2))
-                .map(|p| major.operand(p, edges, solver))
+                .map(|p| major.operand(p, layout))
                 .collect();
         }
         let witness = (0..self.slots.len())
@@ -66,12 +66,13 @@ impl SatQuery<'_> {
         self.route_judgment(i, instantiate, &term, &domain);
         let opening = Bool::or(&[instantiate.clone(), Bool::or(&witness)]);
         let replacement = term.replacement_label(&self.syntax, &witness, instantiate);
+        let (opened, sites) = major.opening_fields(&self.syntax, layout, &opening, &replacement);
         let args = (0..arity.max(2))
             .map(|p| {
                 if p == 1 {
-                    major.open_operand(&self.syntax, edges, &opening, &replacement, solver)
+                    opened.operand(p, layout)
                 } else {
-                    major.operand(p, edges, solver)
+                    major.operand(p, layout)
                 }
             })
             .collect::<Vec<_>>();
@@ -85,16 +86,20 @@ impl SatQuery<'_> {
             self.rule(i, ExistentialIntroduction)
                 .implies(result.same(&inputs[0].1)),
         );
-        let outer = if self
+        let leaf_match = args[1].same(&result);
+        let matches = if self
             .judgments
             .iter()
             .any(|j| j.term.compound().as_bool() == Some(true))
         {
-            result.outer_result(&term, solver)
+            term.compound().ite(
+                &opened.compound_opening(layout, &sites, &term, &result),
+                &leaf_match,
+            )
         } else {
-            result
+            leaf_match
         };
-        solver.assert(instantiate.implies(args[1].same(&outer)));
+        solver.assert(instantiate.implies(matches));
 
         args
     }
