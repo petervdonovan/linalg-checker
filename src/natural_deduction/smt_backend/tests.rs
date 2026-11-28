@@ -11,7 +11,14 @@ pub(super) fn and(xs: Vec<Expr<()>>) -> Expr<()> {
     Expr::new(RawExpr::Finop(Finop::And, xs))
 }
 pub(super) fn context(facts: &[Expr<()>]) -> ProofContext {
+    context_with_naturals(facts, &[])
+}
+
+fn context_with_naturals(facts: &[Expr<()>], naturals: &[&str]) -> ProofContext {
     let mut c = ProofContext::default();
+    for &name in naturals {
+        c.declare_parameter(Variable::new(name), TypeExpr::Nat);
+    }
     for name in ["p", "q", "r", "s"] {
         c.declare_parameter(Variable::new(name), TypeExpr::Bool);
     }
@@ -1380,6 +1387,34 @@ fn proof_report(report: Report) {
         ),
     ];
 
+    let substitution_cases = [
+        (
+            "Substitution into both bounds of an interval",
+            vec![
+                parse("x = y"),
+                and(vec![parse(r"1 \leq x"), parse(r"x \leq 3")]),
+            ],
+            and(vec![parse(r"1 \leq y"), parse(r"y \leq 3")]),
+            1,
+        ),
+        (
+            "Substitution into a sum using a derived equality",
+            vec![
+                implication(p.clone(), parse("x = y")),
+                p.clone(),
+                parse(r"x + 1 \leq 3"),
+            ],
+            parse(r"y + 1 \leq 3"),
+            2,
+        ),
+        (
+            "Substitution of one addend in a repeated sum",
+            vec![parse("x = y"), parse(r"x + x = 2")],
+            parse(r"x + y = 2"),
+            1,
+        ),
+    ];
+
     // Accept every matched side condition so failure here demonstrates the
     // direct backend's inability to find the logical premises.
     struct PermitInstantiation;
@@ -1406,18 +1441,31 @@ fn proof_report(report: Report) {
             };
             (name, facts, goal, search_limits, false)
         });
+    let report_cases =
+        propositional_cases
+            .chain(quantifier_cases)
+            .map(|(name, facts, goal, limits, compare)| {
+                let c = context(&facts);
+                (name, c, facts, goal, limits, compare)
+            });
+    let substitution_cases = substitution_cases
+        .into_iter()
+        .map(|(name, facts, goal, slots)| {
+            let c = context_with_naturals(&facts, &["x", "y"]);
+            let limits = input_limits(&c, &goal, slots, 2);
+            (name, c, facts, goal, limits, false)
+        });
     let options = report.solver_options();
     let mut sections = Vec::new();
     let mut records = Vec::new();
     let mut rows = Vec::new();
     let mut timing_rows = Vec::new();
-    for (name, facts, goal, mut search_limits, compare_direct) in
-        propositional_cases.chain(quantifier_cases)
+    for (name, c, facts, goal, mut search_limits, compare_direct) in
+        report_cases.chain(substitution_cases)
     {
         if matches!(&report,Report::Threads{name:case,..} if case != name) {
             continue;
         }
-        let c = context(&facts);
         search_limits.timeout_ms = Some(30_000);
         let timing = Timings::new(name, 0);
         let SearchLimits {
@@ -1548,7 +1596,7 @@ fn proof_report(report: Report) {
         !matches!(report, Report::Threads { .. }),
         "unknown benchmark case"
     );
-    assert_eq!(rows.len(), 50);
+    assert_eq!(rows.len(), 53);
     if let Report::Bos(mode) = report {
         std::fs::write(
             path.with_extension(format!("bos-{}.timing.csv", mode.name())),

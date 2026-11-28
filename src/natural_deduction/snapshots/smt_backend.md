@@ -52,6 +52,9 @@
 | Existential elimination with a local case proof | SAT |
 | Existential introduction blocked by the exact type requirement | UNSAT |
 | Equality reflexivity with no premises | SAT |
+| Substitution into both bounds of an interval | SAT |
+| Substitution into a sum using a derived equality | SAT |
+| Substitution of one addend in a repeated sum | SAT |
 
 # Contextual reuse
 
@@ -1282,4 +1285,90 @@ Proof tree:
 
 $$
 \dfrac{}{2 = 2}\;(\mathrm{rfl})
+$$
+
+# Substitution into both bounds of an interval
+
+Context:
+
+- $x = y$
+- $1 \le x \land x \le 3$
+
+Goal: $1 \le y \land y \le 3$
+
+Limits: 1 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (2): $x = y$, $1 \le x \land x \le 3$.
+
+
+
+Supporting facts:
+
+- $x = y$
+- $1 \le x \land x \le 3$
+
+Proof tree:
+
+$$
+\dfrac{x = y \qquad 1 \le x \land x \le 3}{1 \le y \land y \le 3}\;(\mathrm{subst})
+$$
+
+# Substitution into a sum using a derived equality
+
+Context:
+
+- $p \implies x = y$
+- $p$
+- $x + 1 \le 3$
+
+Goal: $y + 1 \le 3$
+
+Limits: 2 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (3): $p \implies x = y$, $p$, $x + 1 \le 3$.
+
+
+
+Supporting facts:
+
+- $p \implies x = y$
+- $p$
+- $x + 1 \le 3$
+
+Proof tree:
+
+$$
+\dfrac{\dfrac{p \implies x = y \qquad p}{x = y}\;(\Rightarrow E) \qquad x + 1 \le 3}{y + 1 \le 3}\;(\mathrm{subst})
+$$
+
+# Substitution of one addend in a repeated sum
+
+Context:
+
+- $x = y$
+- $x + x = 2$
+
+Goal: $x + y = 2$
+
+Limits: 1 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (2): $x = y$, $x + x = 2$.
+
+
+
+Supporting facts:
+
+- $x = y$
+- $x + x = 2$
+
+Proof tree:
+
+$$
+\dfrac{x = y \qquad x + x = 2}{x + y = 2}\;(\mathrm{subst})
 $$

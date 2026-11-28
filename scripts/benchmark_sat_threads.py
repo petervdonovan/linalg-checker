@@ -36,7 +36,7 @@ def run_benchmarks():
         for line in (SNAPSHOTS / "smt_backend.md").read_text().splitlines()
         if line.startswith("# ")
     ][1:]
-    assert len(names) == len(set(names)) == 50
+    assert names and len(names) == len(set(names))
     cores = {}
     for cpu in sorted(os.sched_getaffinity(0)):
         topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
@@ -145,8 +145,8 @@ def summarize():
             current = [row["test_case"] for row in rows]
             if names is None:
                 names = current
-            if len(set(current)) != 50 or current != names:
-                raise ValueError("expected the same 50 named cases in each run")
+            if not current or len(set(current)) != len(current) or current != names:
+                raise ValueError("expected the same unique named cases in each run")
             for row in rows:
                 if (int(row["threads"]), int(row["round"]), row["max_dimension"]) != (
                     threads,

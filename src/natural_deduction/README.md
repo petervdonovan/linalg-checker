@@ -132,7 +132,7 @@ construction and replay. Solver assertions contain only Boolean operations.
 
 ### Results and timings
 
-The [SAT proof-search report](snapshots/smt_backend.md) contains the 50
+The [SAT proof-search report](snapshots/smt_backend.md) lists the
 benchmark cases, their effective bounds, outcomes, and decoded proofs. Each
 case has a 30-second solver timeout. The timing CSV gives query construction
 (`query_ms`), solving (`z3_sat_ms`), model decoding and replay (`decode_ms`),
