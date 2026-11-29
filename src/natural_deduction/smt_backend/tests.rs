@@ -101,6 +101,11 @@ pub(super) fn replay(
     conclusion: &Expr<()>,
 ) -> BTreeSet<AssumptionId> {
     match proof {
+        NaturalDeductionProof::Comm { premise } => {
+            let (source, deps) = replay_input(c, premise);
+            propositional_sat::check_comm(c, &source, conclusion);
+            deps
+        }
         NaturalDeductionProof::Assoc { premise } => {
             let (source, deps) = replay_input(c, premise);
             propositional_sat::check_assoc(c, &source, conclusion);
@@ -413,6 +418,10 @@ enum ReferenceProof {
         source: usize,
     },
     And(Vec<ReferenceProof>),
+    Comm {
+        conclusion: Expr<()>,
+        premise: Box<ReferenceProof>,
+    },
     Or {
         conclusion: Expr<()>,
         premise: Box<ReferenceProof>,
@@ -476,6 +485,25 @@ fn reference_proofs(
     }
     if capacity > 0 {
         for (source, formula) in assumptions.iter().enumerate() {
+            // The reference corpus has commuted conjunctions/disjunctions of
+            // contextual operands. Compare the two multisets with multiplicity.
+            if let (RawExpr::Finop(op, from), RawExpr::Finop(other, to)) = (&formula.raw, &goal.raw)
+                && matches!(op, Finop::And | Finop::Or)
+                && op == other
+                && from != to
+                && from.len() == to.len()
+                && from.iter().all(|v| {
+                    from.iter().filter(|x| *x == v).count() == to.iter().filter(|x| *x == v).count()
+                })
+            {
+                result.push(ReferenceProof::Comm {
+                    conclusion: goal.clone(),
+                    premise: Box::new(ReferenceProof::Leaf {
+                        formula: formula.clone(),
+                        source,
+                    }),
+                });
+            }
             projections(
                 formula,
                 ReferenceProof::Leaf {
@@ -645,6 +673,10 @@ fn reference_proofs(
 fn reference_formula(proof: &ReferenceProof) -> Expr<()> {
     match proof {
         ReferenceProof::Leaf { formula, .. }
+        | ReferenceProof::Comm {
+            conclusion: formula,
+            ..
+        }
         | ReferenceProof::Or {
             conclusion: formula,
             ..
@@ -706,9 +738,9 @@ fn reference_search(
     fn dependencies(proof: &ReferenceProof, assumptions: &[Expr<()>]) -> BTreeSet<usize> {
         match proof {
             ReferenceProof::Leaf { source, .. } => BTreeSet::from([*source]),
-            ReferenceProof::Elim { premise, .. } | ReferenceProof::Or { premise, .. } => {
-                dependencies(premise, assumptions)
-            }
+            ReferenceProof::Elim { premise, .. }
+            | ReferenceProof::Comm { premise, .. }
+            | ReferenceProof::Or { premise, .. } => dependencies(premise, assumptions),
             ReferenceProof::And(children) => children
                 .iter()
                 .flat_map(|c| dependencies(c, assumptions))
@@ -748,7 +780,9 @@ fn reference_search(
         match proof {
             ReferenceProof::Leaf { .. } => vec![],
             ReferenceProof::And(c) => c.iter().collect(),
-            ReferenceProof::Elim { premise, .. } | ReferenceProof::Or { premise, .. } => {
+            ReferenceProof::Elim { premise, .. }
+            | ReferenceProof::Comm { premise, .. }
+            | ReferenceProof::Or { premise, .. } => {
                 vec![premise]
             }
             ReferenceProof::Cases {
@@ -1463,6 +1497,9 @@ fn proof_report(report: Report) {
     let bound = parse(r"a + b + c + d \leq u");
     let equality = parse("b + c = t");
     let rewritten = parse(r"a + t + d \leq u");
+    let comm_equality = parse("b + a = t");
+    let comm_source = parse(r"a + b \leq u");
+    let comm_goal = parse(r"t \leq u");
     let regrouping_and_equality_cases = [
         (
             "Regroup a conjunction",
@@ -1512,6 +1549,33 @@ fn proof_report(report: Report) {
             2,
             2,
             3,
+        ),
+        (
+            "Permute a conjunction",
+            vec![and(vec![p.clone(), atom("q")])],
+            and(vec![atom("q"), p.clone()]),
+            1,
+            1,
+            2,
+            1,
+        ),
+        (
+            "Permute a sum before substitution",
+            vec![comm_equality.clone(), comm_source.clone()],
+            comm_goal.clone(),
+            2,
+            2,
+            2,
+            2,
+        ),
+        (
+            "Permutation and substitution need two slots",
+            vec![comm_equality, comm_source],
+            comm_goal,
+            1,
+            2,
+            2,
+            2,
         ),
     ]
     .into_iter()
@@ -1670,7 +1734,7 @@ fn proof_report(report: Report) {
         !matches!(report, Report::Threads { .. }),
         "unknown benchmark case"
     );
-    assert_eq!(rows.len(), 58);
+    assert_eq!(rows.len(), 61);
     if let Report::Bos(mode) = report {
         std::fs::write(
             path.with_extension(format!("bos-{}.timing.csv", mode.name())),
@@ -2309,7 +2373,7 @@ fn case_analysis_matches_reference_and_replays_with_capacity_and_dependency_boun
     for (facts, goal, slots, capacity, bound, expected) in [
         (
             vec![or(vec![p.clone(), q.clone()])],
-            or(vec![q.clone(), p.clone()]),
+            or(vec![q.clone(), p.clone(), atom("r")]),
             3,
             3,
             None,
@@ -2317,7 +2381,7 @@ fn case_analysis_matches_reference_and_replays_with_capacity_and_dependency_boun
         ),
         (
             vec![or(vec![p.clone(), q.clone()])],
-            or(vec![q.clone(), p.clone()]),
+            or(vec![q.clone(), p.clone(), atom("r")]),
             3,
             2,
             None,
@@ -2325,7 +2389,7 @@ fn case_analysis_matches_reference_and_replays_with_capacity_and_dependency_boun
         ),
         (
             vec![or(vec![p.clone(), q.clone()])],
-            or(vec![q.clone(), p.clone()]),
+            or(vec![q.clone(), p.clone(), atom("r")]),
             2,
             3,
             None,

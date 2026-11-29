@@ -33,7 +33,8 @@ impl NaturalDeductionProof {
     }
     pub fn inputs(&self) -> Vec<&ProofInput> {
         match self {
-            Self::Assoc { premise }
+            Self::Comm { premise }
+            | Self::Assoc { premise }
             | Self::Reuse { premise, .. }
             | Self::ConjunctionElimination { premise, .. }
             | Self::DisjunctionIntroduction { premise, .. }

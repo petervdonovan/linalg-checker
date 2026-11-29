@@ -219,6 +219,7 @@ impl SatQuery<'_> {
                 &Bool::and(&[rule(AndIntroduction), &Bool::and(&ready)]),
                 &mut clauses,
             );
+            output.compare(first, rule(Comm), Relation::Equal, &mut clauses);
             output.compare(first, rule(Assoc), Relation::Equal, &mut clauses);
             output.compare(first, rule(AndElimination), Relation::Subset, &mut clauses);
             for r in [OrIntroduction, ImplicationIntroduction] {

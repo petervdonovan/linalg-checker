@@ -124,17 +124,10 @@ fn assoc_grid_sizes() {
         let source = Tree::record(&syntax, capacity);
         let output = Tree::record(&syntax, capacity);
         source.constrain_assoc(&output, &syntax, &solver, &Bool::fresh_const("assoc"));
-        let mut pending = solver.get_assertions();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(bit) = pending.pop() {
-            if seen.insert(bit.clone()) {
-                pending.extend(bit.children().into_iter().map(|b| b.as_bool().unwrap()));
-            }
-        }
         let cells = (2 + capacity * syntax.width).pow(2);
         println!(
             "F={capacity} d={arity}: {cells} suffix cells, {} distinct Boolean AST nodes",
-            seen.len()
+            super::boolean_ast_size(&solver)
         );
     }
 }

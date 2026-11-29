@@ -532,6 +532,7 @@ fn generated_disjunction_requires_boolean_literal_operands() {
 }
 
 mod associativity;
+mod commutativity;
 mod substitution;
 
 pub(super) fn certificate_values(
@@ -579,4 +580,20 @@ pub(super) fn certificate_values(
 pub(in super::super) fn check_assoc(c: &ProofContext, source: &Expr<()>, goal: &Expr<()>) {
     let (codec, syntax, values) = certificate_values(c, &[source, goal]).unwrap();
     assoc::check(&syntax, &codec, &values[0], &values[1]).unwrap();
+}
+
+pub(in super::super) fn check_comm(c: &ProofContext, source: &Expr<()>, goal: &Expr<()>) {
+    let (codec, syntax, values) = certificate_values(c, &[source, goal]).unwrap();
+    comm::check(&syntax, &codec, &values[0], &values[1]).unwrap();
+}
+
+fn boolean_ast_size(solver: &Solver) -> usize {
+    let mut pending = solver.get_assertions();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(bit) = pending.pop() {
+        if seen.insert(bit.clone()) {
+            pending.extend(bit.children().into_iter().map(|b| b.as_bool().unwrap()));
+        }
+    }
+    seen.len()
 }

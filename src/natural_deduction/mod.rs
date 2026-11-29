@@ -60,6 +60,9 @@ pub struct DisjunctionCase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NaturalDeductionProof {
     EqualityReflexivity,
+    Comm {
+        premise: ProofInput,
+    },
     Assoc {
         premise: ProofInput,
     },

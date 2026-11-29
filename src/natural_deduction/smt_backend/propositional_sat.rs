@@ -2,6 +2,7 @@
 use super::*;
 mod assoc;
 mod bos;
+mod comm;
 pub(super) use bos::Bos;
 mod instantiation;
 mod owners;
@@ -9,14 +10,14 @@ mod propagation;
 pub(super) mod subst;
 mod tree;
 use ProofRule::{
-    AndElimination, AndIntroduction, Assoc, EqualityReflexivity, ExistentialElimination,
+    AndElimination, AndIntroduction, Assoc, Comm, EqualityReflexivity, ExistentialElimination,
     ExistentialIntroduction, ImplicationElimination, ImplicationIntroduction, OrElimination,
     OrIntroduction, Subst, UniversalElimination, UniversalIntroduction,
 };
 use instantiation::Judgment;
 use smt_dt::sat_schema::{Kind, Syntax};
 use tree::{Connective, Tree, operands};
-const RULES: [ProofRule; 13] = [
+const RULES: [ProofRule; 14] = [
     ImplicationIntroduction,
     ImplicationElimination,
     AndIntroduction,
@@ -30,6 +31,7 @@ const RULES: [ProofRule; 13] = [
     EqualityReflexivity,
     Subst,
     Assoc,
+    Comm,
 ];
 
 fn choose(solver: &Solver, present: &Bool, alternatives: &[Bool]) {
@@ -443,7 +445,11 @@ impl<'a> SatQuery<'a> {
         let arity = self.limits.max_finop_arity;
         let (major, edges) = Tree::symbolic(
             solver,
-            &Bool::and(&[&slot.inference, &self.rule(i, Assoc).not()]),
+            &Bool::and(&[
+                &slot.inference,
+                &self.rule(i, Assoc).not(),
+                &self.rule(i, Comm).not(),
+            ]),
             &self.syntax,
             cap,
             Kind::Expr,
@@ -487,7 +493,7 @@ impl<'a> SatQuery<'a> {
         let args = self.rule_operands(i, &instantiate, &major, &edges, &inputs);
         for (rule, tag) in &slot.rules {
             let connective = match rule {
-                Assoc => None,
+                Assoc | Comm => None,
                 ImplicationIntroduction | ImplicationElimination => Some(Connective::Imp),
                 AndIntroduction | AndElimination => Some(Connective::And),
                 OrIntroduction | OrElimination => Some(Connective::Or),
@@ -538,6 +544,10 @@ impl<'a> SatQuery<'a> {
             for (p, ((present, input), needed)) in inputs.iter().zip(required).enumerate() {
                 solver.assert(tag.implies(present.eq(needed)));
                 let matches = match (rule, p) {
+                    (Comm, 0) => {
+                        input.constrain_comm(&slot.output, &self.syntax, solver, tag);
+                        Bool::from_bool(true)
+                    }
                     (Assoc, 0) => {
                         input.constrain_assoc(&slot.output, &self.syntax, solver, tag);
                         Bool::from_bool(true)
@@ -1011,13 +1021,19 @@ impl SatQuery<'_> {
                     premises.push(evidence(pos, &derived, &mut ids)?);
                 }
             }
-            let (proof, deps) = if rule == Assoc {
+            let (proof, deps) = if matches!(rule, Assoc | Comm) {
                 let [(premise, deps)]: [Evidence; 1] = premises
                     .try_into()
-                    .map_err(|_| invalid("assoc requires one formula premise"))?;
+                    .map_err(|_| invalid("reordering requires one formula premise"))?;
                 let source = self.selected_formula(model, Some((i, 0)))?;
-                assoc::check(&self.syntax, &self.codec, &source, &raw)?;
-                (NaturalDeductionProof::Assoc { premise }, deps)
+                let proof = if rule == Comm {
+                    comm::check(&self.syntax, &self.codec, &source, &raw)?;
+                    NaturalDeductionProof::Comm { premise }
+                } else {
+                    assoc::check(&self.syntax, &self.codec, &source, &raw)?;
+                    NaturalDeductionProof::Assoc { premise }
+                };
+                (proof, deps)
             } else if rule == Subst {
                 let [(equality, mut deps), (source, other)]: [Evidence; 2] = premises
                     .try_into()
@@ -1071,4 +1087,4 @@ impl SatQuery<'_> {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(super) use tests::check_assoc;
+pub(super) use tests::{check_assoc, check_comm};

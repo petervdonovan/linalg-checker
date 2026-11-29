@@ -2,6 +2,7 @@
 //! the other one-hot tags denote leaves. Two additional bits carry a natural literal.
 //! An absent field has all bits false.
 mod assoc;
+mod comm;
 use super::*;
 use smt_dt::sat_schema::{Kind, Part, Syntax};
 

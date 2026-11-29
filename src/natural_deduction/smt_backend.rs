@@ -30,6 +30,7 @@ enum ProofRule {
     EqualityReflexivity,
     Subst,
     Assoc,
+    Comm,
 }
 
 fn at_most(bits: &[Bool], bound: usize) -> Bool {

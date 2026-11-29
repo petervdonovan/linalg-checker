@@ -102,6 +102,13 @@ dependencies of its single premise. For example, regrouping a flat sum as
 `b + c = t`. Each step occupies a proof slot. Empty and unary operators
 retain their explicit grouping.
 
+One `comm` inference permutes the immediate operands of addition, conjunction,
+or disjunction. It uses one formula premise and one proof slot. Several
+occurrences can change in the same inference, preserving grouping and repeated
+operands. For example, `(a + b)(c + d)` can become `(b + a)(d + c)`.
+Multiplication keeps its factors in order. The scoped premise and conclusion
+suffice to replay the rule independently of the SAT permutation choices.
+
 ### Search limits
 
 Supply all three `ExpressionLimits` in `SearchLimits::expressions`. Each
@@ -153,6 +160,21 @@ REFRESH_SMT_REPORT=1 cargo test --lib backend_proof_snapshots -- --test-threads=
 ```
 
 An ordinary run of that test compares the generated Markdown with the committed snapshot. The [diameter-reduction comparison](../../docs/sat-diameter-reduction.md) gives per-case timings with the production shortcuts enabled and disabled.
+
+### Commutativity circuit size
+
+For two formula groups of capacity $F$ and schema field width $d$, the
+`comm` circuit has $F^2$ subtree comparisons and $Fd^2$ permutation bits.
+Each premise row's permutation is shared across every candidate conclusion
+row. Run `cargo test --lib comm_grid_sizes -- --ignored --nocapture` to
+count distinct reachable Boolean AST nodes before SAT preprocessing.
+
+| Compound rows | Field width | Permutation bits | Subtree cells | Boolean AST nodes |
+|---:|---:|---:|---:|---:|
+| 2 | 3 | 18 | 4 | 1,577 |
+| 3 | 3 | 27 | 9 | 2,871 |
+| 4 | 3 | 36 | 16 | 4,614 |
+| 4 | 4 | 64 | 16 | 6,334 |
 
 ### Bag-of-symbols experiment
 

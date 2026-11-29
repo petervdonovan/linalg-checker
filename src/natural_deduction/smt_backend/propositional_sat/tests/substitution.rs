@@ -32,7 +32,7 @@ fn subsets_agree_with_concrete_reference_and_replay() {
     let c = context(&[eq.clone(), source.clone()]);
     let negate = |formula| Expr::new(RawExpr::Monop(crate::Monop::Not, formula));
     let opaque = context(&[eq.clone(), negate(source.clone())]);
-    for mask in 0..8 {
+    for mask in 0usize..8 {
         let operands = (0..3)
             .map(|i| {
                 if mask & (1 << i) == 0 {
@@ -50,10 +50,12 @@ fn subsets_agree_with_concrete_reference_and_replay() {
             .collect();
         assert_eq!(proof.is_some(), mask & 4 != 0 && !indices.is_empty());
         // Negation has no introduction/elimination rules in this backend. At
-        // one slot the only possibilities are contextual reuse or a rewrite.
+        // one slot comm can also permute the source's single q.
         match run(&opaque, &negate(goal.clone()), bounds(1, 2, 3, 2)) {
-            Ok(_) => assert!(mask & 4 != 0),
-            Err(SearchError::NoProofWithinBounds(_)) => assert_eq!(mask & 4, 0),
+            Ok(_) => assert!(mask & 4 != 0 || mask.count_ones() == 1),
+            Err(SearchError::NoProofWithinBounds(_)) => {
+                assert!(mask & 4 == 0 && mask.count_ones() != 1)
+            }
             Err(e) => panic!("unexpected error for occurrence mask {mask}: {e}"),
         }
         if let Some(d) = proof {

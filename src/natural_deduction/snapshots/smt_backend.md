@@ -60,6 +60,9 @@
 | Regrouping and substitution need two slots | UNSAT |
 | Regroup and substitute twice in a sum bound | SAT |
 | Equality of sums by reflexivity and two substitutions | SAT |
+| Permute a conjunction | SAT |
+| Permute a sum before substitution | SAT |
+| Permutation and substitution need two slots | UNSAT |
 
 # Contextual reuse
 
@@ -283,7 +286,7 @@ Found proof.
 
 Remaining assumptions (4): $p$, $q$, $r$, $s$.
 
-Combined the established conjuncts.
+Regrouped operands by associativity.
 
 Supporting facts:
 
@@ -295,7 +298,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad r}{\left(p \land q\right) \land r}\;(\land I) \qquad \dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad s}{\left(p \land q\right) \land s}\;(\land I)}{\left(\left(p \land q\right) \land r\right) \land \left(\left(p \land q\right) \land s\right)}\;(\land I)
+\dfrac{\dfrac{\dfrac{p \qquad q \qquad \dfrac{r \qquad p}{r \land p}\;(\land I)}{p \land q \land \left(r \land p\right)}\;(\land I) \qquad q \qquad s}{\left(p \land q \land \left(r \land p\right)\right) \land q \land s}\;(\land I)}{\left(\left(p \land q\right) \land r\right) \land \left(\left(p \land q\right) \land s\right)}\;(\mathrm{assoc})
 $$
 
 # Missing contextual premise
@@ -324,7 +327,7 @@ Found proof.
 
 Remaining assumptions (1): $p \land q$.
 
-Selected conjunct 1.
+Selected conjunct 2.
 
 Supporting facts:
 
@@ -333,7 +336,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{p \land q}{p}\;(\land E_{1})
+\dfrac{\dfrac{p \land q}{q \land p}\;(\mathrm{comm})}{p}\;(\land E_{2})
 $$
 
 # Third conjunct of an n-ary assumption
@@ -376,7 +379,7 @@ Found proof.
 
 Remaining assumptions (1): $p \land \left(q \land r\right)$.
 
-Selected conjunct 3.
+Selected conjunct 2.
 
 Supporting facts:
 
@@ -385,7 +388,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{p \land \left(q \land r\right)}{p \land q \land r}\;(\mathrm{assoc})}{r}\;(\land E_{3})
+\dfrac{\dfrac{p \land \left(q \land r\right)}{q \land r}\;(\land E_{2})}{r}\;(\land E_{2})
 $$
 
 # Projection under implication introduction
@@ -821,13 +824,7 @@ Found proof.
 
 Remaining assumptions (1): $p \lor q$.
 
-- Case 1 ($p$): discharged 1 assumption(s).
-- Case 2 ($q$): discharged 1 assumption(s).
 
-Discharged assumptions:
-
-- $a_{1}$: $p$
-- $a_{2}$: $q$
 
 Supporting facts:
 
@@ -836,7 +833,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{p \lor q \qquad \dfrac{\left[p\right]^{a_{1}}}{q \lor p}\;(\lor I_{2}) \qquad \dfrac{\left[q\right]^{a_{2}}}{q \lor p}\;(\lor I_{1})}{q \lor p}\;(\lor E\,[a_{1},a_{2}])
+\dfrac{\dfrac{}{q = q}\;(\mathrm{rfl}) \qquad \dfrac{p \lor q}{q \lor p}\;(\mathrm{comm})}{q \lor p}\;(\mathrm{subst})
 $$
 
 # Ternary disjunction case analysis
@@ -853,15 +850,9 @@ Found proof.
 
 Remaining assumptions (1): $p \lor q \lor r$.
 
-- Case 1 ($p$): discharged 1 assumption(s).
-- Case 2 ($q$): discharged 1 assumption(s).
-- Case 3 ($r$): discharged 1 assumption(s).
-
-Discharged assumptions:
-
-- $a_{1}$: $p$
-- $a_{2}$: $q$
-- $a_{3}$: $r$
+- Case 1 ($p$): discharged 0 assumption(s) (vacuous discharge).
+- Case 2 ($q$): discharged 0 assumption(s) (vacuous discharge).
+- Case 3 ($r$): discharged 0 assumption(s) (vacuous discharge).
 
 Supporting facts:
 
@@ -870,7 +861,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{p \lor q \lor r \qquad \dfrac{\left[p\right]^{a_{1}}}{r \lor q \lor p}\;(\lor I_{3}) \qquad \dfrac{\left[q\right]^{a_{2}}}{r \lor q \lor p}\;(\lor I_{2}) \qquad \dfrac{\left[r\right]^{a_{3}}}{r \lor q \lor p}\;(\lor I_{1})}{r \lor q \lor p}\;(\lor E\,[a_{1},a_{2},a_{3}])
+\dfrac{p \lor q \lor r \qquad \dfrac{p \lor q \lor r}{r \lor q \lor p}\;(\mathrm{comm}) \qquad \dfrac{p \lor q \lor r}{r \lor q \lor p}\;(\mathrm{comm}) \qquad \dfrac{p \lor q \lor r}{r \lor q \lor p}\;(\mathrm{comm})}{r \lor q \lor p}\;(\lor E)
 $$
 
 # Nested case analysis
@@ -887,13 +878,13 @@ Found proof.
 
 Remaining assumptions (1): $p \lor \left(q \lor p\right)$.
 
-- Case 1 ($p \lor q$): discharged 1 assumption(s).
-- Case 2 ($p$): discharged 1 assumption(s).
+- Case 1 ($p$): discharged 0 assumption(s) (vacuous discharge).
+- Case 2 ($q$): discharged 0 assumption(s) (vacuous discharge).
 
 Discharged assumptions:
 
-- $a_{1}$: $p \lor q$
-- $a_{2}$: $p$
+- $a_{1}$: $p$
+- $a_{2}$: $p \lor q$
 
 Supporting facts:
 
@@ -902,7 +893,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{p \lor \left(q \lor p\right)}{\left(p \lor q\right) \lor p}\;(\mathrm{assoc}) \qquad \left[p \lor q\right]^{a_{1}} \qquad \dfrac{\dfrac{p \lor \left(q \lor p\right) \qquad \left[p\right]^{a_{2}} \qquad \left[p\right]^{a_{2}}}{p}\;(\lor E\,[a_{2}])}{p \lor q}\;(\lor I_{1})}{p \lor q}\;(\lor E\,[a_{1},a_{2}])
+\dfrac{\dfrac{\dfrac{p \lor \left(q \lor p\right)}{p \lor \left(p \lor q\right)}\;(\mathrm{comm}) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1}) \qquad \left[p \lor q\right]^{a_{2}}}{p \lor q}\;(\lor E\,[a_{1},a_{2}]) \qquad \dfrac{\dfrac{p \lor \left(q \lor p\right)}{p \lor \left(p \lor q\right)}\;(\mathrm{comm}) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1}) \qquad \left[p \lor q\right]^{a_{2}}}{p \lor q}\;(\lor E\,[a_{1},a_{2}]) \qquad \dfrac{\dfrac{p \lor \left(q \lor p\right)}{p \lor \left(p \lor q\right)}\;(\mathrm{comm}) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1}) \qquad \left[p \lor q\right]^{a_{2}}}{p \lor q}\;(\lor E\,[a_{1},a_{2}])}{p \lor q}\;(\lor E)
 $$
 
 # Repeated disjuncts
@@ -949,9 +940,21 @@ Limits: 1 rule slots, 3 premises per inference, finop arity 3, unbounded root de
 
 Found proof.
 
-Remaining assumptions (1): $r$.
+Remaining assumptions (2): $p \lor q$, $r$.
 
-This statement is already established in the current context.
+- Case 1 ($p$): discharged 0 assumption(s) (vacuous discharge).
+- Case 2 ($q$): discharged 0 assumption(s) (vacuous discharge).
+
+Supporting facts:
+
+- $p \lor q$
+- $r$
+
+Proof tree:
+
+$$
+\dfrac{p \lor q \qquad r \qquad r}{r}\;(\lor E)
+$$
 
 # Case analysis retains source dependencies
 
@@ -1170,16 +1173,16 @@ Remaining assumptions (0): none.
 
 Generalized 1 parameter(s), discharging 0 assumption(s).
 
-- $w_{3}$ generalized as $x^{\prime}$
+- $w_{2}$ generalized as $x^{\prime}$
 
 Discharged assumptions:
 
-- $a_{1}$: $w_{\text{3}} = 2$
+- $a_{1}$: $w_{\text{2}} = 2$
 
 Proof tree:
 
 $$
-\dfrac{\dfrac{\left[w_{\text{3}} = 2\right]^{a_{1}}}{w_{\text{3}} = 2 \implies w_{\text{3}} = 2}\;(\Rightarrow I\,[a_{1}])}{\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies x^{\prime} = 2\right)}\;(\forall I)
+\dfrac{\dfrac{\left[w_{\text{2}} = 2\right]^{a_{1}}}{w_{\text{2}} = 2 \implies w_{\text{2}} = 2}\;(\Rightarrow I\,[a_{1}])}{\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies x^{\prime} = 2\right)}\;(\forall I)
 $$
 
 # Universal reflexivity
@@ -1479,11 +1482,78 @@ Remaining assumptions (2): $a = b$, $c = d$.
 
 Supporting facts:
 
-- $a = b$
 - $c = d$
+- $a = b$
 
 Proof tree:
 
 $$
-\dfrac{a = b \qquad \dfrac{c = d \qquad \dfrac{}{a + c = a + c}\;(\mathrm{rfl})}{a + c = a + d}\;(\mathrm{subst})}{a + c = b + d}\;(\mathrm{subst})
+\dfrac{c = d \qquad \dfrac{a = b \qquad \dfrac{}{a + c = a + c}\;(\mathrm{rfl})}{a + c = b + c}\;(\mathrm{subst})}{a + c = b + d}\;(\mathrm{subst})
 $$
+
+# Permute a conjunction
+
+Context:
+
+- $p \land q$
+
+Goal: $q \land p$
+
+Limits: 1 rule slots, 1 premises per inference, finop arity 2, unbounded root dependencies, expression slots 1 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (1): $p \land q$.
+
+Permuted operands by commutativity.
+
+Supporting facts:
+
+- $p \land q$
+
+Proof tree:
+
+$$
+\dfrac{p \land q}{q \land p}\;(\mathrm{comm})
+$$
+
+# Permute a sum before substitution
+
+Context:
+
+- $b + a = t$
+- $a + b \le u$
+
+Goal: $t \le u$
+
+Limits: 2 rule slots, 2 premises per inference, finop arity 2, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (2): $b + a = t$, $a + b \le u$.
+
+
+
+Supporting facts:
+
+- $b + a = t$
+- $a + b \le u$
+
+Proof tree:
+
+$$
+\dfrac{b + a = t \qquad \dfrac{a + b \le u}{b + a \le u}\;(\mathrm{comm})}{t \le u}\;(\mathrm{subst})
+$$
+
+# Permutation and substitution need two slots
+
+Context:
+
+- $b + a = t$
+- $a + b \le u$
+
+Goal: $t \le u$
+
+Limits: 1 rule slots, 2 premises per inference, finop arity 2, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+no proof within encoding and budget (1 rule slots, 2 premises, finop arity 2, root dependencies unbounded, expression slots 2 formula, 0 term, 0 type)
