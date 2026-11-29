@@ -58,6 +58,8 @@
 | Regroup a conjunction | SAT |
 | Regroup a sum before substitution | SAT |
 | Regrouping and substitution need two slots | UNSAT |
+| Regroup and substitute twice in a sum bound | SAT |
+| Equality of sums by reflexivity and two substitutions | SAT |
 
 # Contextual reuse
 
@@ -1427,3 +1429,61 @@ Goal: $a + t + d \le u$
 Limits: 1 rule slots, 2 premises per inference, finop arity 4, unbounded root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
 
 no proof within encoding and budget (1 rule slots, 2 premises, finop arity 4, root dependencies unbounded, expression slots 3 formula, 0 term, 0 type)
+
+# Regroup and substitute twice in a sum bound
+
+Context:
+
+- $a + b = t$
+- $c = d$
+- $a + b + c \le u$
+
+Goal: $t + d \le u$
+
+Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (3): $a + b = t$, $c = d$, $a + b + c \le u$.
+
+
+
+Supporting facts:
+
+- $a + b = t$
+- $c = d$
+- $a + b + c \le u$
+
+Proof tree:
+
+$$
+\dfrac{a + b = t \qquad \dfrac{c = d \qquad \dfrac{a + b + c \le u}{\left(a + b\right) + c \le u}\;(\mathrm{assoc})}{\left(a + b\right) + d \le u}\;(\mathrm{subst})}{t + d \le u}\;(\mathrm{subst})
+$$
+
+# Equality of sums by reflexivity and two substitutions
+
+Context:
+
+- $a = b$
+- $c = d$
+
+Goal: $a + c = b + d$
+
+Limits: 3 rule slots, 2 premises per inference, finop arity 2, unbounded root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (2): $a = b$, $c = d$.
+
+
+
+Supporting facts:
+
+- $a = b$
+- $c = d$
+
+Proof tree:
+
+$$
+\dfrac{a = b \qquad \dfrac{c = d \qquad \dfrac{}{a + c = a + c}\;(\mathrm{rfl})}{a + c = a + d}\;(\mathrm{subst})}{a + c = b + d}\;(\mathrm{subst})
+$$

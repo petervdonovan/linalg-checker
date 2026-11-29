@@ -1463,7 +1463,7 @@ fn proof_report(report: Report) {
     let bound = parse(r"a + b + c + d \leq u");
     let equality = parse("b + c = t");
     let rewritten = parse(r"a + t + d \leq u");
-    let assoc_cases = [
+    let regrouping_and_equality_cases = [
         (
             "Regroup a conjunction",
             vec![and(vec![p.clone(), and(vec![atom("q"), atom("r")])])],
@@ -1491,6 +1491,28 @@ fn proof_report(report: Report) {
             4,
             3,
         ),
+        (
+            "Regroup and substitute twice in a sum bound",
+            vec![
+                parse("a + b = t"),
+                parse("c = d"),
+                parse(r"a + b + c \leq u"),
+            ],
+            parse(r"t + d \leq u"),
+            3,
+            2,
+            3,
+            3,
+        ),
+        (
+            "Equality of sums by reflexivity and two substitutions",
+            vec![parse("a = b"), parse("c = d")],
+            parse("a + c = b + d"),
+            3,
+            2,
+            2,
+            3,
+        ),
     ]
     .into_iter()
     .map(|(name, facts, goal, slots, premises, arity, formula)| {
@@ -1511,8 +1533,9 @@ fn proof_report(report: Report) {
     let mut records = Vec::new();
     let mut rows = Vec::new();
     let mut timing_rows = Vec::new();
-    for (name, c, facts, goal, mut search_limits, compare_direct) in
-        report_cases.chain(substitution_cases).chain(assoc_cases)
+    for (name, c, facts, goal, mut search_limits, compare_direct) in report_cases
+        .chain(substitution_cases)
+        .chain(regrouping_and_equality_cases)
     {
         if matches!(&report,Report::Threads{name:case,..} if case != name) {
             continue;
@@ -1647,7 +1670,7 @@ fn proof_report(report: Report) {
         !matches!(report, Report::Threads { .. }),
         "unknown benchmark case"
     );
-    assert_eq!(rows.len(), 56);
+    assert_eq!(rows.len(), 58);
     if let Report::Bos(mode) = report {
         std::fs::write(
             path.with_extension(format!("bos-{}.timing.csv", mode.name())),
