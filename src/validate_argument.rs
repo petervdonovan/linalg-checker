@@ -32,6 +32,7 @@ use crate::{
 };
 
 use crate::deep_clone::deep_clone;
+use crate::natural_deduction::smt_backend::SearchLimits;
 
 const POSITIVE: VisitContext = VisitContext {
     logical_polarity: true,
@@ -96,6 +97,9 @@ pub enum StepCheck {
     },
     Unknown {
         environment: Option<Rc<Environment>>,
+    },
+    BackendInconclusive {
+        message: String,
     },
     Error {
         environment: Rc<Environment>,
@@ -172,6 +176,30 @@ pub struct Argument {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments(pub Vec<Argument>);
 
+/// Selects which backends can establish or refute a claim.
+///
+/// Validation tries local natural deduction, SMT proof search, then
+/// counterexample search. Typing, consistency, and definedness checks are shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationConfig {
+    /// Search for counterexamples by lowering each concrete environment.
+    pub qf_ra: bool,
+    /// Match local natural deduction rules against established facts.
+    pub natural_deduction: bool,
+    /// Search for a natural deduction proof within the supplied bounds.
+    pub natural_deduction_smt: Option<SearchLimits>,
+}
+
+impl Default for ValidationConfig {
+    fn default() -> Self {
+        Self {
+            qf_ra: true,
+            natural_deduction: true,
+            natural_deduction_smt: None,
+        }
+    }
+}
+
 impl Goal {
     fn reset(&mut self, max_dimension: u64) {
         reset_validation(&mut self.validation, max_dimension);
@@ -199,6 +227,16 @@ impl Argument {
         max_dimension: u64,
         timings: &Timings,
     ) -> Result<(), ArgumentValidationError> {
+        self.validate_with_config(max_dimension, timings, ValidationConfig::default())
+    }
+
+    /// Validate this argument and its subgoals with the selected backends.
+    pub fn validate_with_config(
+        &mut self,
+        max_dimension: u64,
+        timings: &Timings,
+        config: ValidationConfig,
+    ) -> Result<(), ArgumentValidationError> {
         let _total = timings.scope("total_ms");
         let before = timings.scope("before_preprocessing_complete_ms");
         self.error = None;
@@ -206,6 +244,7 @@ impl Argument {
         let mut context = crate::natural_deduction::ProofContext::default();
         let mut run = ValidationRun {
             timings: timings.clone(),
+            config,
             max_dimension,
             next_tracker: 0,
             givens: Vec::new(),
@@ -223,6 +262,16 @@ impl Arguments {
     /// The supplied collector controls whether this collection is timed.
     /// Returned collectors are independent records, one per argument.
     pub fn validate(&mut self, max_dimension: u64, timings: &Timings) -> Vec<Timings> {
+        self.validate_with_config(max_dimension, timings, ValidationConfig::default())
+    }
+
+    /// Validate each argument with the same backend configuration.
+    pub fn validate_with_config(
+        &mut self,
+        max_dimension: u64,
+        timings: &Timings,
+        config: ValidationConfig,
+    ) -> Vec<Timings> {
         let mut records = Vec::with_capacity(self.0.len());
         for argument in &mut self.0 {
             let record = if timings.enabled() {
@@ -233,7 +282,7 @@ impl Arguments {
                 record.max_dimension = max_dimension;
                 record
             };
-            if let Err(error) = argument.validate(max_dimension, &record) {
+            if let Err(error) = argument.validate_with_config(max_dimension, &record, config) {
                 argument.error = Some(error);
             }
             records.push(record);
@@ -248,6 +297,7 @@ struct ClaimResult {
 }
 struct ValidationRun {
     timings: Timings,
+    config: ValidationConfig,
     givens: Vec<PreparedExpression>,
     lexical_expressions: Vec<Expr<()>>,
     lowering: natural_deduction::LoweringCache,

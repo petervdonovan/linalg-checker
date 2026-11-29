@@ -1,12 +1,35 @@
-use linalg_sandbox::natural_deduction::{NaturalDeductionProof as NdProof, ReuseKind};
+use linalg_sandbox::natural_deduction::{
+    NaturalDeductionProof as NdProof, ProofInput, ReuseKind,
+    smt_backend::{ExpressionLimits, SearchLimits},
+};
+use linalg_sandbox::timing::Timings;
 use linalg_sandbox::validate_argument::{
-    ArgumentItem, Arguments, StepCheck, StepValidationData, ToFromMd,
+    ArgumentItem, Arguments, StepCheck, StepValidationData, ToFromMd, ValidationConfig,
 };
 use linalg_sandbox::{Finop, RawExpr};
 
 const MAX_DIMENSION: u64 = 2;
 const INPUT: &str = include_str!("fixtures/validate_arguments_input.md");
 const EXPECTED: &str = include_str!("fixtures/validate_arguments_output.md");
+const SMT_INPUT: &str = include_str!("fixtures/validate_arguments_naturaldeductionsmt_input.md");
+const SMT_EXPECTED: &str =
+    include_str!("fixtures/validate_arguments_naturaldeductionsmt_output.md");
+const SMT_ONLY: ValidationConfig = ValidationConfig {
+    qf_ra: false,
+    natural_deduction: false,
+    natural_deduction_smt: Some(SearchLimits {
+        max_rule_slots: 2,
+        max_premises: 2,
+        max_finop_arity: 2,
+        expressions: ExpressionLimits {
+            formula: 3,
+            term: 2,
+            ty: 1,
+        },
+        max_root_dependencies: None,
+        timeout_ms: Some(5_000),
+    }),
+};
 
 fn without_final_newline(value: &str) -> &str {
     value.strip_suffix('\n').unwrap_or(value)
@@ -21,9 +44,14 @@ fn argument_input_is_canonical_markdown() {
 #[test]
 fn validates_arguments_matching_committed_markdown() {
     let mut arguments = Arguments::parse_str(INPUT);
-    let timings = arguments.validate(
+    let timings = arguments.validate_with_config(
         MAX_DIMENSION,
-        &linalg_sandbox::timing::Timings::new("", MAX_DIMENSION),
+        &Timings::new("", MAX_DIMENSION),
+        ValidationConfig {
+            qf_ra: true,
+            natural_deduction: true,
+            natural_deduction_smt: None,
+        },
     );
     let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/validate_arguments_output.md");
@@ -39,6 +67,170 @@ fn validates_arguments_matching_committed_markdown() {
         return;
     }
     assert_eq!(actual, without_final_newline(EXPECTED));
+}
+
+#[test]
+fn validates_arguments_naturaldeductionsmt_matching_committed_markdown() {
+    let mut arguments = Arguments::parse_str(SMT_INPUT);
+    assert_eq!(arguments.to_string(), without_final_newline(SMT_INPUT));
+    arguments.validate_with_config(MAX_DIMENSION, &Timings::default(), SMT_ONLY);
+
+    let [reflexivity, chain] = arguments.0.as_slice() else {
+        panic!("expected two SMT fixture arguments");
+    };
+    assert!(reflexivity.error.is_none());
+    assert!(chain.error.is_none());
+    assert!(matches!(
+        deduction(&reflexivity.root.validation),
+        NdProof::EqualityReflexivity
+    ));
+    assert!(matches!(
+        deduction(&chain.root.validation),
+        NdProof::ImplicationElimination {
+            antecedent: ProofInput::Local { proof, .. }, ..
+        } if matches!(**proof, NdProof::ImplicationElimination { .. })
+    ));
+    assert!(matches!(
+        sentence(&reflexivity.root, 0).validation.checks.as_slice(),
+        [StepCheck::BackendInconclusive { .. }]
+    ));
+
+    let actual = arguments.to_string();
+    if std::env::var_os("UPDATE_EXPECT").is_some() {
+        let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/validate_arguments_naturaldeductionsmt_output.md");
+        std::fs::write(output, format!("{actual}\n"))
+            .expect("failed to update SMT natural deduction fixture");
+        return;
+    }
+    assert_eq!(actual, without_final_newline(SMT_EXPECTED));
+}
+
+#[test]
+fn validation_backends_can_be_enabled_independently() {
+    let mut arguments = Arguments::parse_str(SMT_INPUT);
+    let disabled = ValidationConfig {
+        natural_deduction_smt: None,
+        ..SMT_ONLY
+    };
+    let timings = Timings::default();
+    arguments.validate_with_config(
+        MAX_DIMENSION,
+        &timings,
+        ValidationConfig {
+            natural_deduction: true,
+            ..disabled
+        },
+    );
+    assert!(matches!(
+        arguments.0[1].root.validation.checks.as_slice(),
+        [StepCheck::BackendInconclusive { .. }]
+    ));
+
+    arguments.validate_with_config(
+        MAX_DIMENSION,
+        &timings,
+        ValidationConfig {
+            qf_ra: true,
+            ..disabled
+        },
+    );
+    assert_counterexample(&sentence(&arguments.0[0].root, 0).validation);
+    assert!(matches!(
+        arguments.0[0].root.validation.checks.as_slice(),
+        [StepCheck::Unsat { .. }]
+    ));
+
+    arguments.validate_with_config(
+        MAX_DIMENSION,
+        &timings,
+        ValidationConfig {
+            qf_ra: true,
+            natural_deduction: true,
+            ..SMT_ONLY
+        },
+    );
+    assert!(matches!(
+        deduction(&arguments.0[1].root.validation),
+        NdProof::ImplicationElimination { .. }
+    ));
+    assert_counterexample(&sentence(&arguments.0[0].root, 0).validation);
+
+    arguments.validate_with_config(MAX_DIMENSION, &timings, disabled);
+    assert!(arguments.0.iter().all(|argument| matches!(
+        argument.root.validation.checks.as_slice(),
+        [StepCheck::BackendInconclusive { .. }]
+    )));
+}
+
+#[test]
+fn smt_proofs_require_defined_expressions() {
+    let mut arguments = Arguments::parse_str(
+        r"# Potentially undefined claim
+
+Given:
+
+- $x \in \mathbb{R}$
+
+WTS $x^{\frac{1}{2}} = x^{\frac{1}{2}}$
+",
+    );
+    arguments.validate_with_config(
+        MAX_DIMENSION,
+        &Timings::default(),
+        ValidationConfig {
+            natural_deduction_smt: Some(SearchLimits {
+                max_rule_slots: 1,
+                max_premises: 0,
+                expressions: ExpressionLimits {
+                    formula: 5,
+                    term: 0,
+                    ty: 0,
+                },
+                ..SMT_ONLY.natural_deduction_smt.unwrap()
+            }),
+            ..SMT_ONLY
+        },
+    );
+    let argument = &arguments.0[0];
+    assert!(argument.error.is_none());
+    assert!(matches!(
+        argument.root.validation.checks.as_slice(),
+        [
+            StepCheck::MayBeUndefined { .. },
+            StepCheck::BackendInconclusive { .. }
+        ]
+    ));
+}
+
+#[test]
+fn smt_proof_validation_respects_local_binder_scopes() {
+    let mut arguments = Arguments::parse_str(
+        r"# Universal reflexivity
+
+WTS $\forall n \in \mathbb{N}, n = n$
+",
+    );
+    arguments.validate_with_config(
+        MAX_DIMENSION,
+        &Timings::default(),
+        ValidationConfig {
+            natural_deduction_smt: Some(SearchLimits {
+                max_rule_slots: 3,
+                ..SMT_ONLY.natural_deduction_smt.unwrap()
+            }),
+            ..SMT_ONLY
+        },
+    );
+    let argument = &arguments.0[0];
+    assert!(argument.error.is_none());
+    assert!(matches!(
+        deduction(&argument.root.validation),
+        NdProof::UniversalIntroduction {
+            premise: ProofInput::Local { proof, .. },
+            ..
+        } if matches!(**proof, NdProof::EqualityReflexivity)
+    ));
 }
 
 fn is_verified(validation: &StepValidationData) -> bool {

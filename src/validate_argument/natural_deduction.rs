@@ -4,6 +4,8 @@ use super::*;
 use crate::natural_deduction as nd;
 use crate::type_resolver::MaybeTyped;
 
+mod smt_proof;
+
 #[derive(Default)]
 pub(super) struct LoweringCache {
     entries: BTreeMap<nd::InterpretationId, Result<Rc<PreparedExpression>, TypeError>>,
@@ -583,12 +585,12 @@ pub(super) fn validate_claim(
     context: &mut nd::ProofContext,
     run: &mut ValidationRun,
 ) -> Result<Option<nd::FactId>, ArgumentValidationError> {
-    let result = {
-        let interpreter = LexicalInterpreter {
-            givens: &run.givens,
-            max_dimension: run.max_dimension,
-            timings: &run.timings,
-        };
+    let interpreter = LexicalInterpreter {
+        givens: &run.givens,
+        max_dimension: run.max_dimension,
+        timings: &run.timings,
+    };
+    let result = if run.config.natural_deduction {
         let mut checks = quantifier::DimensionChecks {
             context,
             givens: &run.givens,
@@ -596,6 +598,11 @@ pub(super) fn validate_claim(
             evidence: Vec::new(),
         };
         nd::follows_from_natural_deduction(context, sentence, &interpreter, &mut checks)
+    } else {
+        match nd::FormulaInterpreter::check(&interpreter, context, sentence) {
+            Ok(conclusion) => nd::NaturalDeductionResult::NoMatch { conclusion },
+            Err(error) => nd::NaturalDeductionResult::Invalid { error },
+        }
     };
     let Some(checked) = result.checked().cloned() else {
         let nd::NaturalDeductionResult::Invalid { error } = result else {
@@ -652,7 +659,7 @@ pub(super) fn validate_claim(
             return Ok(None);
         }
     };
-    if proof.is_none() {
+    if proof.is_none() && run.config.natural_deduction {
         for view in &views {
             let mut checks = quantifier::DimensionChecks {
                 context,
@@ -685,13 +692,39 @@ pub(super) fn validate_claim(
             }
         }
     }
+    let mut smt_failure = None;
+    let mut smt_validation = StepValidationData::default();
+    let mut smt_proof_found = false;
+    if proof.is_none()
+        && let Some(limits) = run.config.natural_deduction_smt
+    {
+        match smt_proof::search(context, &checked, limits, &run.timings) {
+            Ok(mut derivation) => {
+                if smt_proof::check(
+                    &checked,
+                    prepared.as_deref(),
+                    &mut derivation,
+                    context,
+                    &mut smt_validation,
+                    run,
+                ) {
+                    proof = Some(vec![derivation]);
+                    smt_proof_found = true;
+                } else {
+                    smt_failure = Some("Could not establish definedness for the SMT proof.".into());
+                }
+            }
+            Err(error) => smt_failure = Some(format!("SMT proof search: {error}.")),
+        }
+    }
     if let Some(mut derivations) = proof {
         let opening = matches!(
             derivations[0].proof.inference(),
             nd::NaturalDeductionProof::ExistentialElimination { .. }
         );
-        if let nd::NaturalDeductionProof::UniversalElimination { assignments, .. } =
-            derivations[0].proof.inference()
+        if !smt_proof_found
+            && let nd::NaturalDeductionProof::UniversalElimination { assignments, .. } =
+                derivations[0].proof.inference()
         {
             for term in assignments.values() {
                 let reflexivity = Expr::new(RawExpr::CmpChain(CmpChain {
@@ -710,7 +743,8 @@ pub(super) fn validate_claim(
                 }
             }
         }
-        if !opening
+        if !smt_proof_found
+            && !opening
             && let Some(p) = &prepared
             && !check_definedness(p, &checking_scope, validation, run)?
         {
@@ -738,6 +772,19 @@ pub(super) fn validate_claim(
         return Ok(Some(id));
     }
     drop(checking_scope);
+    if !run.config.qf_ra {
+        validation.checks.extend(smt_validation.checks);
+        validation.checks.push(StepCheck::BackendInconclusive {
+            message: smt_failure.unwrap_or_else(|| {
+                if run.config.natural_deduction {
+                    "Local natural deduction did not establish this claim.".into()
+                } else {
+                    "No claim validation backends are enabled.".into()
+                }
+            }),
+        });
+        return Ok(None);
+    }
     let accepted = if let Ok(spec) = QuantifierSpec::from_analyzed(checked.analyzed()) {
         if !spec.questionable.is_empty() {
             validation.checks.push(StepCheck::QuestionableQuantifier {

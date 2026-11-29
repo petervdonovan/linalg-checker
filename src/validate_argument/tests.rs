@@ -1332,6 +1332,7 @@ WTS $a > 0$"#,
     );
     let mut context = crate::natural_deduction::ProofContext::default();
     let mut run = super::ValidationRun {
+        config: Default::default(),
         timings: Timings::default(),
         max_dimension: 2,
         next_tracker: 0,

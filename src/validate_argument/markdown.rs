@@ -441,6 +441,15 @@ fn validation_details(
             "<details>\n<summary>Inconclusive</summary>\n\n{message}\n</details>"
         ));
     }
+    if let Some(StepCheck::BackendInconclusive { message }) = validation
+        .checks
+        .iter()
+        .find(|check| matches!(check, StepCheck::BackendInconclusive { .. }))
+    {
+        return Some(format!(
+            "<details>\n<summary>Inconclusive</summary>\n\n{message}\n</details>"
+        ));
+    }
     if validation
         .checks
         .iter()
