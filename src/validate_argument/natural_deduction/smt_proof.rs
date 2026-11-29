@@ -19,16 +19,16 @@ impl nd::FormulaInterpreter for CheckedConclusion<'_> {
 pub(super) fn search(
     context: &nd::ProofContext,
     conclusion: &nd::CheckedFormula,
-    limits: SearchLimits,
+    sizing: SearchSizing,
     timings: &Timings,
 ) -> Result<nd::Derivation, SearchError> {
     let search_timings = Timings::default();
     search_timings.set_enabled(timings.enabled());
-    let result = nd::smt_backend::find_proof(
+    let result = nd::smt_backend::find_proof_with_sizing(
         context,
         conclusion.written(),
         &CheckedConclusion(conclusion),
-        limits,
+        sizing,
         &search_timings,
     );
     for (name, time) in search_timings.times() {
@@ -80,13 +80,13 @@ pub(super) fn check(
     true
 }
 
-struct Definedness<'a> {
+struct Definedness<'a, 'run, 'observer> {
     validation: &'a mut StepValidationData,
-    run: &'a mut ValidationRun,
+    run: &'a mut ValidationRun<'run, 'observer>,
     used_solver: bool,
 }
 
-impl Definedness<'_> {
+impl Definedness<'_, '_, '_> {
     fn prepared(&mut self, prepared: &PreparedExpression, context: &nd::ProofContext) -> bool {
         if prepared
             .side_conditions

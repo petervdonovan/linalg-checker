@@ -1339,6 +1339,9 @@ WTS $a > 0$"#,
         givens: Vec::new(),
         lexical_expressions: Vec::new(),
         lowering: super::natural_deduction::LoweringCache::default(),
+        argument: &argument.name,
+        observer: None,
+        step_path: Vec::new(),
     };
     let outcome =
         super::natural_deduction::validate_goal(&mut argument.root, &mut context, &mut run, None)

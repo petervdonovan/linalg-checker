@@ -4,6 +4,7 @@
 use super::*;
 mod propositional_sat;
 pub use propositional_sat::find_proof;
+pub(crate) use propositional_sat::find_proof_with_sizing;
 mod quantifier;
 mod routing;
 use crate::smt_dt::{self, ExprDatatype};
@@ -83,6 +84,88 @@ pub struct ExpressionLimits {
     /// Judgment type occurrence capacity.
     pub ty: usize,
 }
+
+/// The fractional headroom added to adaptive SMT bounds, represented exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmtHeadroom {
+    numerator: u64,
+    denominator: u64,
+}
+
+impl Default for SmtHeadroom {
+    fn default() -> Self {
+        Self {
+            numerator: 2,
+            denominator: 10,
+        }
+    }
+}
+
+impl std::str::FromStr for SmtHeadroom {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "expected a nonnegative decimal fraction in range";
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        let fraction = fraction.trim_end_matches('0');
+        if value.is_empty()
+            || value == "."
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|c| c.is_ascii_digit())
+        {
+            return Err(INVALID);
+        }
+        let denominator = 10u64
+            .checked_pow(fraction.len().try_into().map_err(|_| INVALID)?)
+            .ok_or(INVALID)?;
+        let whole = if whole.is_empty() {
+            0
+        } else {
+            whole.parse::<u64>().map_err(|_| INVALID)?
+        };
+        let fraction = if fraction.is_empty() {
+            0
+        } else {
+            fraction.parse::<u64>().map_err(|_| INVALID)?
+        };
+        let numerator = whole
+            .checked_mul(denominator)
+            .and_then(|whole| whole.checked_add(fraction))
+            .ok_or(INVALID)?;
+        Ok(Self {
+            numerator,
+            denominator,
+        })
+    }
+}
+
+impl SmtHeadroom {
+    fn expand(self, size: usize) -> Result<usize, SearchError> {
+        let extra = (size as u128 * self.numerator as u128).div_ceil(self.denominator as u128);
+        let extra = usize::try_from(extra).ok();
+        extra
+            .and_then(|extra| size.checked_add(extra))
+            .ok_or(SearchError::InvalidOptions(
+                "adaptive search bounds overflow",
+            ))
+    }
+}
+
+/// Select fixed bounds or size each query using the supplied headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchSizing {
+    Fixed(SearchLimits),
+    Adaptive(SmtHeadroom),
+}
+
+impl From<SearchLimits> for SearchSizing {
+    fn from(limits: SearchLimits) -> Self {
+        Self::Fixed(limits)
+    }
+}
+
 #[derive(Debug)]
 pub enum SearchError {
     InvalidConclusion(crate::type_resolver::TypeError),

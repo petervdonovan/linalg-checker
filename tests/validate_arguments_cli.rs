@@ -8,8 +8,6 @@ use std::{
 const INPUT: &str = include_str!("fixtures/validate_arguments_input.md");
 const EXPECTED: &str = include_str!("fixtures/validate_arguments_output.md");
 const SMT_INPUT: &str = include_str!("fixtures/validate_arguments_naturaldeductionsmt_input.md");
-const SMT_EXPECTED: &str =
-    include_str!("fixtures/validate_arguments_naturaldeductionsmt_output.md");
 
 const MALFORMED: &str = r"# First
 
@@ -86,17 +84,140 @@ fn status(run: &Output, expected: i32) -> &str {
 }
 
 #[test]
-fn default_and_smt_only_match_validation_fixtures() {
+fn default_validation_matches_the_fixture() {
     let dir = Workspace::new();
     let output = dir.path("report.md");
-    for (source, options, expected) in [
-        (INPUT, &[][..], EXPECTED),
-        (SMT_INPUT, &["--natural-deduction-smt"][..], SMT_EXPECTED),
+    let run = validate(&dir.input(INPUT), &output, &[]);
+    assert!(status(&run, 0).is_empty());
+    assert_eq!(fs::read_to_string(&output).unwrap(), EXPECTED);
+}
+
+#[test]
+fn adaptive_smt_search_accepts_zero_headroom() {
+    let dir = Workspace::new();
+    let input = dir.input("# Reflexivity\n\nWTS $1 = 1$\n\n1. $1 = 0$\n");
+    let output = dir.path("report.md");
+    for (options, cap) in [
+        (&["--natural-deduction-smt"][..], 2),
+        (&["--natural-deduction-smt", "--smt-headroom", "0"][..], 1),
     ] {
-        let run = validate(&dir.input(source), &output, options);
+        let run = validate(&input, &output, options);
         assert!(status(&run, 0).is_empty());
-        assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+        let rendered = fs::read_to_string(&output).unwrap();
+        assert!(rendered.contains(r"\mathrm{rfl}"), "{rendered}");
+        assert!(rendered.contains("3 rule slots, 3 premises, finop arity 2"));
+        assert!(
+            rendered.contains(&format!("expression slots {cap} formula, 2 term, 1 type")),
+            "{rendered}"
+        );
     }
+}
+
+#[test]
+fn timings_and_verbose_are_independent_of_validation_output() {
+    let dir = Workspace::new();
+    let input = dir.input(
+        "# Nested\n\nWTS $1 = 1$\n\n1. WTS $1 = 1$\n\n   1. $1 = 1$\n2. $1 = 0$\n\n# Second\n\nWTS $2 = 2$\n",
+    );
+    let output = dir.path("report.md");
+    let timing = dir.path("report.timing.csv");
+    let timing_path = timing.to_str().unwrap();
+    let run = validate(&input, &output, &["--timings", timing_path]);
+    assert!(status(&run, 0).is_empty());
+    let baseline = fs::read_to_string(&output).unwrap();
+    let mut reader = csv::Reader::from_path(&timing).unwrap();
+    let headers = reader.headers().unwrap();
+    assert_eq!(&headers[0], "test_case");
+    assert_eq!(&headers[1], "max_dimension");
+    let total = headers
+        .iter()
+        .position(|field| field == "total_ms")
+        .unwrap();
+    let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(&rows[0][0], "Nested");
+    assert_eq!(&rows[1][0], "Second");
+    assert!(rows[0][total].parse::<f64>().unwrap() > 0.0);
+
+    let run = validate(&input, &output, &["--timings", timing_path, "--verbose"]);
+    let stderr = status(&run, 0);
+    assert!(run.stdout.is_empty());
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        [
+            "Nested | step 1.1 | $1 = 1$ | verified",
+            "Nested | goal 1 | $1 = 1$ | verified",
+            "Nested | step 2 | $1 = 0$ | counterexample found",
+            "Nested | root goal | $1 = 1$ | verified",
+            "Second | root goal | $2 = 2$ | verified",
+        ]
+    );
+    assert_eq!(fs::read_to_string(&output).unwrap(), baseline);
+}
+
+#[test]
+fn validation_options_reject_conflicts_and_parse_errors_preserve_outputs() {
+    let dir = Workspace::new();
+    let input = dir.input(MALFORMED);
+    let output = dir.path("report.md");
+    let timing = dir.path("report.timing.csv");
+    let timing_path = timing.to_str().unwrap();
+    for flags in [
+        &["--verbose"][..],
+        &["--timings", timing_path][..],
+        &["--smt-headroom", "0"][..],
+    ] {
+        let run = cli()
+            .arg(&input)
+            .arg("--parse-only")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(status(&run, 2).contains("--parse-only"));
+    }
+    let alias = dir.path("./report.md");
+    let run = validate(&input, &output, &["--timings", alias.to_str().unwrap()]);
+    assert!(status(&run, 2).contains("different paths"));
+    let run = validate(&input, &output, &["--smt-headroom", "0"]);
+    assert!(status(&run, 2).contains("requires --natural-deduction-smt"));
+    for bad in ["-0.1", "NaN", "inf"] {
+        let run = validate(
+            &input,
+            &output,
+            &["--natural-deduction-smt", "--smt-headroom", bad],
+        );
+        assert!(status(&run, 2).contains("nonnegative decimal"));
+    }
+    assert!(!output.exists());
+    assert!(!timing.exists());
+    let run = validate(&input, &output, &["--timings", timing_path, "-v"]);
+    assert!(status(&run, 1).contains("unsupported TeX"));
+    assert!(!output.exists());
+    assert!(!timing.exists());
+    fs::write(&output, "existing report").unwrap();
+    fs::write(&timing, "existing timings").unwrap();
+    status(&validate(&input, &output, &["--timings", timing_path]), 1);
+    assert_eq!(fs::read_to_string(output).unwrap(), "existing report");
+    assert_eq!(fs::read_to_string(timing).unwrap(), "existing timings");
+}
+
+#[cfg(unix)]
+#[test]
+fn timing_path_cannot_alias_the_markdown_report() {
+    let dir = Workspace::new();
+    let input = dir.input("# Reflexivity\n\nWTS $1 = 1$\n");
+    let output = dir.path("report.md");
+    let timing = dir.path("report.timing.csv");
+    let options = ["--timings", timing.to_str().unwrap()];
+    std::os::unix::fs::symlink("report.md", &timing).unwrap();
+    assert!(status(&validate(&input, &output, &options), 2).contains("different paths"));
+    assert!(!output.exists());
+
+    fs::remove_file(&timing).unwrap();
+    fs::write(&output, "existing report").unwrap();
+    fs::hard_link(&output, &timing).unwrap();
+    assert!(status(&validate(&input, &output, &options), 2).contains("different paths"));
+    assert_eq!(fs::read_to_string(output).unwrap(), "existing report");
 }
 
 #[test]

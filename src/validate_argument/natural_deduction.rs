@@ -240,6 +240,22 @@ pub(super) fn validate_goal(
     run: &mut ValidationRun,
     forced: Option<(&Variable, u64)>,
 ) -> Result<GoalOutcome, ArgumentValidationError> {
+    let result = validate_goal_inner(goal, parent, run, forced);
+    run.report_progress(
+        true,
+        &goal.conclusion,
+        &goal.validation,
+        result.as_ref().err(),
+    );
+    result
+}
+
+fn validate_goal_inner(
+    goal: &mut Goal,
+    parent: &mut nd::ProofContext,
+    run: &mut ValidationRun<'_, '_>,
+    forced: Option<(&Variable, u64)>,
+) -> Result<GoalOutcome, ArgumentValidationError> {
     if goal.tactic.is_some() {
         return validate_induction(goal, parent, run);
     }
@@ -262,15 +278,13 @@ pub(super) fn validate_goal(
             return Ok(GoalOutcome::default());
         }
         goal.validation.givens_feasible = true;
-        for item in &mut goal.steps {
-            match item {
-                ArgumentItem::Sentence(step) => {
-                    validate_claim(&step.sentence, &mut step.validation, &mut context, run)?;
-                }
+        for (index, item) in goal.steps.iter_mut().enumerate() {
+            run.at_step(index, |run| match item {
+                ArgumentItem::Sentence(step) => validate_step(step, &mut context, run),
                 ArgumentItem::Goal(child) => {
-                    validate_goal(child, &mut context, run, None)?;
+                    validate_goal(child, &mut context, run, None).map(|_| ())
                 }
-            }
+            })?;
         }
         let conclusion_fact =
             validate_claim(&goal.conclusion, &mut goal.validation, &mut context, run)?;
@@ -298,6 +312,21 @@ pub(super) fn validate_goal(
     run.givens.truncate(scope_len);
     run.lexical_expressions.truncate(scope_len);
     result
+}
+
+fn validate_step(
+    step: &mut ArgumentStep,
+    context: &mut nd::ProofContext,
+    run: &mut ValidationRun<'_, '_>,
+) -> Result<(), ArgumentValidationError> {
+    let result = validate_claim(&step.sentence, &mut step.validation, context, run);
+    run.report_progress(
+        false,
+        &step.sentence,
+        &step.validation,
+        result.as_ref().err(),
+    );
+    result.map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -420,16 +449,9 @@ fn validate_induction(
     let mut context = parent.clone();
     let mut base = false;
     let mut step = false;
-    for item in &mut goal.steps {
-        match item {
-            ArgumentItem::Sentence(sentence) => {
-                validate_claim(
-                    &sentence.sentence,
-                    &mut sentence.validation,
-                    &mut context,
-                    run,
-                )?;
-            }
+    for (index, item) in goal.steps.iter_mut().enumerate() {
+        run.at_step(index, |run| match item {
+            ArgumentItem::Sentence(step) => validate_step(step, &mut context, run),
             ArgumentItem::Goal(child) => {
                 let is_base = obligations.matches_base(child);
                 let is_step = obligations.matches_step(child);
@@ -441,8 +463,9 @@ fn validate_induction(
                 )?;
                 base |= is_base && outcome.validated && outcome.exported;
                 step |= is_step && outcome.validated && outcome.exported;
+                Ok(())
             }
-        }
+        })?;
     }
     if base && step {
         goal.validation.environments_exhaustive = true;
@@ -696,9 +719,9 @@ pub(super) fn validate_claim(
     let mut smt_validation = StepValidationData::default();
     let mut smt_proof_found = false;
     if proof.is_none()
-        && let Some(limits) = run.config.natural_deduction_smt
+        && let Some(sizing) = run.config.natural_deduction_smt
     {
-        match smt_proof::search(context, &checked, limits, &run.timings) {
+        match smt_proof::search(context, &checked, sizing, &run.timings) {
             Ok(mut derivation) => {
                 if smt_proof::check(
                     &checked,

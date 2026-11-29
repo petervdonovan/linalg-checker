@@ -33,6 +33,7 @@ const RULES: [ProofRule; 14] = [
     Assoc,
     Comm,
 ];
+const ADAPTIVE_TIMEOUT_MS: u32 = 15_000;
 
 fn choose(solver: &Solver, present: &Bool, alternatives: &[Bool]) {
     solver.assert(present.eq(Bool::or(alternatives)));
@@ -58,6 +59,49 @@ fn premise_width(limits: SearchLimits) -> usize {
     limits
         .max_premises
         .min(limits.max_finop_arity.saturating_add(1).max(3))
+}
+
+fn adaptive_limits<'a>(
+    codec: &ExprDatatype,
+    formulas: impl Iterator<Item = &'a Datatype>,
+    seeds: &[quantifier::Seed],
+    headroom: SmtHeadroom,
+) -> Result<SearchLimits, SearchError> {
+    const TERM_SLOTS: usize = 2;
+    let (mut formula, mut ty, mut arity) = (0, 0, 0);
+    let mut seen = std::collections::HashSet::new();
+    for value in formulas.filter(|value| seen.insert(*value)) {
+        let size = codec.sat_size(value)?;
+        formula = formula.max(size.occurrences);
+        ty = ty.max(size.type_occurrences);
+        arity = arity.max(size.finop_arity);
+    }
+    for seed in seeds {
+        let term = codec.sat_size(&seed.term)?;
+        if term.occurrences <= TERM_SLOTS {
+            let domain = codec.sat_size(&seed.ty)?;
+            ty = ty.max(domain.occurrences);
+            arity = arity.max(term.finop_arity).max(domain.finop_arity);
+        }
+    }
+    let max_finop_arity = headroom.expand(arity)?.max(2);
+    let max_premises = max_finop_arity
+        .checked_add(1)
+        .ok_or(SearchError::InvalidOptions(
+            "adaptive premise width overflow",
+        ))?;
+    Ok(SearchLimits {
+        max_rule_slots: 3,
+        max_premises,
+        max_finop_arity,
+        expressions: ExpressionLimits {
+            formula: headroom.expand(formula)?,
+            term: TERM_SLOTS,
+            ty: headroom.expand(ty)?.max(1),
+        },
+        max_root_dependencies: None,
+        timeout_ms: Some(ADAPTIVE_TIMEOUT_MS),
+    })
 }
 
 struct Slot {
@@ -126,7 +170,7 @@ impl<'a> SatQuery<'a> {
         context: &'a ProofContext,
         goal: &Expr<()>,
         interpreter: &impl FormulaInterpreter,
-        limits: SearchLimits,
+        sizing: impl Into<SearchSizing>,
         options: SolverOptions,
     ) -> Result<Self, SearchError> {
         let SolverOptions {
@@ -134,28 +178,20 @@ impl<'a> SatQuery<'a> {
             bos,
             threads,
         } = options;
-        let cap = limits.expressions.formula;
-        if limits.timeout_ms == Some(0) {
+        let sizing = sizing.into();
+        if matches!(sizing, SearchSizing::Fixed(limits) if limits.timeout_ms == Some(0)) {
             return Err(SearchError::InvalidOptions("timeout must be positive"));
-        }
-        let tactic = z3::Tactic::new("sat");
-        let mut sat_params = Params::new();
-        sat_params.set_u32("threads", threads.get());
-        let solver = tactic.with(&sat_params).solver();
-        if let Some(ms) = limits.timeout_ms {
-            let mut params = Params::new();
-            params.set_u32("timeout", ms);
-            solver.set_params(&params);
         }
         let checked = interpreter
             .check(context, goal)
             .map_err(SearchError::InvalidConclusion)?;
-        let n = limits.max_rule_slots;
-        let bounds = limits.expressions;
-        let mut codec = ExprDatatype::scoped(
-            &Bool::fresh_const("sat_syntax").to_string(),
-            limits.max_finop_arity,
-        );
+        let namespace = Bool::fresh_const("sat_syntax").to_string();
+        // Adaptive SAT trees enforce their finite-operator width through Syntax.
+        // The codec can therefore encode concrete inputs once, before sizing.
+        let mut codec = match sizing {
+            SearchSizing::Fixed(limits) => ExprDatatype::scoped(&namespace, limits.max_finop_arity),
+            SearchSizing::Adaptive(_) => ExprDatatype::scoped_unbounded(&namespace),
+        };
         let mut variables = context.types.types.keys().collect::<Vec<_>>();
         variables.sort();
         for v in variables {
@@ -178,6 +214,36 @@ impl<'a> SatQuery<'a> {
                 .collect();
             leaves.push((premise, v, deps));
         }
+        let indices = ambient
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
+        let limits = match sizing {
+            SearchSizing::Fixed(limits) => limits,
+            SearchSizing::Adaptive(headroom) => adaptive_limits(
+                &codec,
+                std::iter::once(&target_value)
+                    .chain(&assumption_values)
+                    .chain(leaves.iter().map(|(_, value, _)| value)),
+                &seeds,
+                headroom,
+            )?,
+        };
+        let tactic = z3::Tactic::new("sat");
+        let mut sat_params = Params::new();
+        sat_params.set_u32("threads", threads.get());
+        let solver = tactic.with(&sat_params).solver();
+        if let Some(ms) = limits.timeout_ms {
+            let mut params = Params::new();
+            params.set_u32("timeout", ms);
+            solver.set_params(&params);
+        }
+        let n = limits.max_rule_slots;
+        let bounds = limits.expressions;
+        let cap = bounds.formula;
         let width = premise_width(limits);
         let temporaries = n
             .checked_mul(limits.max_finop_arity.min(width.saturating_sub(1)).max(1))
@@ -189,15 +255,13 @@ impl<'a> SatQuery<'a> {
             .and_then(|k| k.checked_add(temporaries))
             .and_then(|k| k.checked_add(ambient.len()))
             .ok_or(SearchError::InvalidOptions("assumption capacity overflow"))?;
-        let indices = ambient
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(i, id)| (id, i))
-            .collect();
-        let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
         codec.register_nonces(n);
-        let syntax = Syntax::new(&codec, cap.max(bounds.ty).max(bounds.term), n);
+        let syntax = Syntax::with_arity(
+            &codec,
+            cap.max(bounds.ty).max(bounds.term),
+            n,
+            limits.max_finop_arity,
+        );
         // Syntax distinguishes Expr from Type; logical positions also require
         // a Boolean value. Bound variables and nonces get their types in scope.
         let mut non_boolean = Vec::new();
@@ -638,11 +702,21 @@ pub fn find_proof(
     limits: SearchLimits,
     timings: &Timings,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
+    find_proof_with_sizing(context, goal, interpreter, limits.into(), timings)
+}
+
+pub(crate) fn find_proof_with_sizing(
+    context: &ProofContext,
+    goal: &Expr<()>,
+    interpreter: &impl FormulaInterpreter,
+    sizing: SearchSizing,
+    timings: &Timings,
+) -> Result<(CheckedFormula, Derivation), SearchError> {
     find_proof_with_options(
         context,
         goal,
         interpreter,
-        limits,
+        sizing,
         timings,
         SolverOptions::production(),
     )
@@ -652,17 +726,22 @@ pub(super) fn find_proof_with_options(
     context: &ProofContext,
     goal: &Expr<()>,
     interpreter: &impl FormulaInterpreter,
-    limits: SearchLimits,
+    sizing: impl Into<SearchSizing>,
     timings: &Timings,
     options: SolverOptions,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
     let _total = timings.scope("total_ms");
+    let sizing = sizing.into();
     let query = {
         let _build = timings.scope("query_ms");
-        SatQuery::build_with_options(context, goal, interpreter, limits, options)?
+        SatQuery::build_with_options(context, goal, interpreter, sizing, options)?
     };
-    let status = timings.check(&query.solver, "z3_sat_ms");
-    check_status(status, query.solver.get_reason_unknown(), limits)?;
+    if matches!(sizing, SearchSizing::Adaptive(_)) {
+        check_adaptive(&query, timings)?;
+    } else {
+        let status = timings.check(&query.solver, "z3_sat_ms");
+        check_status(status, query.solver.get_reason_unknown(), query.limits)?;
+    }
     let _decode = timings.scope("decode_ms");
     let model = query
         .solver
@@ -670,6 +749,33 @@ pub(super) fn find_proof_with_options(
         .ok_or_else(|| invalid("missing SAT model"))?;
     let result = query.decode(&model)?;
     Ok((query.checked, result))
+}
+
+fn check_adaptive(query: &SatQuery<'_>, timings: &Timings) -> Result<(), SearchError> {
+    // Active slots are a prefix. Prefer a shorter proof so extra capacity does
+    // not introduce speculative intermediate formulas when a direct proof fits.
+    let timeout = std::time::Duration::from_millis(u64::from(ADAPTIVE_TIMEOUT_MS));
+    let started = std::time::Instant::now();
+    let _solve = timings.scope("z3_sat_ms");
+    for allowed in 0..=query.slots.len() {
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            return Err(SearchError::Timeout {
+                reason: "adaptive search exhausted its solver budget".into(),
+            });
+        };
+        let mut params = Params::new();
+        params.set_u32("timeout", remaining.as_millis().max(1) as u32);
+        query.solver.set_params(&params);
+        let status = if let Some(next) = query.slots.get(allowed) {
+            query.solver.check_assumptions(&[next.active.not()])
+        } else {
+            query.solver.check()
+        };
+        if status != SatResult::Unsat {
+            return check_status(status, query.solver.get_reason_unknown(), query.limits);
+        }
+    }
+    Err(SearchError::NoProofWithinBounds(query.limits))
 }
 
 type Evidence = (ProofInput, BTreeSet<usize>);

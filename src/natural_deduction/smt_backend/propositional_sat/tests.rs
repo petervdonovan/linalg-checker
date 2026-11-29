@@ -18,6 +18,98 @@ fn test_codec(vars: &[Variable], cap: usize, arity: usize) -> (ExprDatatype, Syn
     let syntax = Syntax::new(&codec, cap, 0);
     (codec, syntax)
 }
+
+#[test]
+fn adaptive_bounds_fit_premises_and_judgment_types() {
+    let mut codec = ExprDatatype::scoped_unbounded("adaptive_size");
+    let p = atom("p");
+    let q = atom("q");
+    let conclusion = codec.encode(&p).unwrap();
+    let premise = codec
+        .encode(&Expr::<()>::new(RawExpr::Finop(
+            Finop::Or,
+            vec![
+                p.clone(),
+                q.clone(),
+                atom("r"),
+                atom("s"),
+                implication(p, q),
+            ],
+        )))
+        .unwrap();
+    let ty = TypeExpr::Set(Box::new(TypeExpr::Set(Box::new(TypeExpr::Real))));
+    let seed = quantifier::Seed {
+        term: conclusion.clone(),
+        ty: codec.encode_scoped_type(&ty).unwrap(),
+        variables: BTreeSet::new(),
+        dependencies: BTreeSet::new(),
+    };
+    let seeds = [seed];
+    let limits = |headroom| {
+        adaptive_limits(
+            &codec,
+            [&conclusion, &premise].into_iter(),
+            &seeds,
+            headroom,
+        )
+        .unwrap()
+    };
+
+    let default = limits(SmtHeadroom::default());
+    assert_eq!(
+        default.expressions,
+        ExpressionLimits {
+            formula: 3,
+            term: 2,
+            ty: 3
+        }
+    );
+    assert_eq!(default.max_finop_arity, 6);
+    assert_eq!(premise_width(default), 7);
+    assert_eq!(default.max_rule_slots, 3);
+    assert_eq!(default.timeout_ms, Some(15_000));
+    assert_eq!(default.max_root_dependencies, None);
+
+    let zero = limits("0".parse().unwrap());
+    assert_eq!(
+        zero.expressions,
+        ExpressionLimits {
+            formula: 2,
+            term: 2,
+            ty: 2
+        }
+    );
+    assert_eq!(zero.max_finop_arity, 5);
+    assert_eq!(premise_width(zero), 6);
+    assert_eq!(
+        "0.07".parse::<SmtHeadroom>().unwrap().expand(100).unwrap(),
+        107
+    );
+}
+
+#[test]
+fn adaptive_search_can_use_three_premises_in_one_rule() {
+    let premises = vec![atom("p"), atom("q"), atom("r")];
+    let context = context(&premises);
+    let goal = and(premises);
+    let (_, derivation) = find_proof_with_sizing(
+        &context,
+        &goal,
+        &SurfaceInterpreter,
+        SearchSizing::Adaptive("0".parse().unwrap()),
+        &Timings::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        &derivation.proof,
+        NaturalDeductionProof::ConjunctionIntroduction { premises } if premises.len() == 3
+    ));
+    assert_eq!(
+        derivation.assumptions,
+        replay(&context, &derivation.proof, &goal)
+    );
+}
+
 #[test]
 fn implication_sat_alignment() {
     let atoms = ["p", "q", "r", "s"].map(Variable::new);

@@ -32,7 +32,7 @@ use crate::{
 pub use markdown::ArgumentParseDiagnostic;
 
 use crate::deep_clone::deep_clone;
-use crate::natural_deduction::smt_backend::SearchLimits;
+use crate::natural_deduction::smt_backend::{SearchLimits, SearchSizing};
 
 const POSITIVE: VisitContext = VisitContext {
     logical_polarity: true,
@@ -200,6 +200,41 @@ impl Default for ValidationConfig {
     }
 }
 
+/// Backend selection with either fixed or adaptive SMT limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationOptions {
+    pub qf_ra: bool,
+    pub natural_deduction: bool,
+    pub natural_deduction_smt: Option<SearchSizing>,
+}
+
+impl From<ValidationConfig> for ValidationOptions {
+    fn from(config: ValidationConfig) -> Self {
+        Self {
+            qf_ra: config.qf_ra,
+            natural_deduction: config.natural_deduction,
+            natural_deduction_smt: config.natural_deduction_smt.map(SearchSizing::Fixed),
+        }
+    }
+}
+
+impl Default for ValidationOptions {
+    fn default() -> Self {
+        ValidationConfig::default().into()
+    }
+}
+
+/// The completed check of a written proof step or goal.
+pub struct ValidationProgress<'a> {
+    pub argument: &'a str,
+    /// One-based indices through the proof lists. The root goal has an empty path.
+    pub step_path: &'a [usize],
+    pub is_goal: bool,
+    pub claim: &'a Expr<()>,
+    pub validation: &'a StepValidationData,
+    pub error: Option<&'a ArgumentValidationError>,
+}
+
 impl Goal {
     fn reset(&mut self, max_dimension: u64) {
         reset_validation(&mut self.validation, max_dimension);
@@ -237,6 +272,16 @@ impl Argument {
         timings: &Timings,
         config: ValidationConfig,
     ) -> Result<(), ArgumentValidationError> {
+        self.validate_with_options(max_dimension, timings, config.into(), None)
+    }
+
+    fn validate_with_options<'a, 'observer>(
+        &'a mut self,
+        max_dimension: u64,
+        timings: &Timings,
+        config: ValidationOptions,
+        observer: Option<&'a mut (dyn FnMut(ValidationProgress<'_>) + 'observer)>,
+    ) -> Result<(), ArgumentValidationError> {
         let _total = timings.scope("total_ms");
         let before = timings.scope("before_preprocessing_complete_ms");
         self.error = None;
@@ -250,6 +295,9 @@ impl Argument {
             givens: Vec::new(),
             lexical_expressions: Vec::new(),
             lowering: natural_deduction::LoweringCache::default(),
+            argument: &self.name,
+            observer,
+            step_path: Vec::new(),
         };
         drop(before);
         let _after = timings.scope("after_preprocessing_complete_ms");
@@ -272,6 +320,17 @@ impl Arguments {
         timings: &Timings,
         config: ValidationConfig,
     ) -> Vec<Timings> {
+        self.validate_with_options(max_dimension, timings, config.into(), None)
+    }
+
+    /// Validate the collection and report each attempted step or goal as it completes.
+    pub fn validate_with_options(
+        &mut self,
+        max_dimension: u64,
+        timings: &Timings,
+        config: ValidationOptions,
+        mut observer: Option<&mut dyn FnMut(ValidationProgress<'_>)>,
+    ) -> Vec<Timings> {
         let mut records = Vec::with_capacity(self.0.len());
         for argument in &mut self.0 {
             let record = if timings.enabled() {
@@ -282,7 +341,10 @@ impl Arguments {
                 record.max_dimension = max_dimension;
                 record
             };
-            if let Err(error) = argument.validate_with_config(max_dimension, &record, config) {
+            let observer = observer.as_deref_mut();
+            if let Err(error) =
+                argument.validate_with_options(max_dimension, &record, config, observer)
+            {
                 argument.error = Some(error);
             }
             records.push(record);
@@ -295,14 +357,48 @@ impl Arguments {
 struct ClaimResult {
     validated: bool,
 }
-struct ValidationRun {
+struct ValidationRun<'a, 'observer> {
     timings: Timings,
-    config: ValidationConfig,
+    config: ValidationOptions,
     givens: Vec<PreparedExpression>,
     lexical_expressions: Vec<Expr<()>>,
     lowering: natural_deduction::LoweringCache,
     max_dimension: u64,
     next_tracker: usize,
+    argument: &'a str,
+    observer: Option<&'a mut (dyn FnMut(ValidationProgress<'_>) + 'observer)>,
+    step_path: Vec<usize>,
+}
+
+impl ValidationRun<'_, '_> {
+    fn at_step<T>(&mut self, index: usize, validate: impl FnOnce(&mut Self) -> T) -> T {
+        if self.observer.is_none() {
+            return validate(self);
+        }
+        self.step_path.push(index + 1);
+        let result = validate(self);
+        self.step_path.pop();
+        result
+    }
+
+    fn report_progress(
+        &mut self,
+        is_goal: bool,
+        claim: &Expr<()>,
+        validation: &StepValidationData,
+        error: Option<&ArgumentValidationError>,
+    ) {
+        if let Some(observer) = &mut self.observer {
+            observer(ValidationProgress {
+                argument: self.argument,
+                step_path: &self.step_path,
+                is_goal,
+                claim,
+                validation,
+                error,
+            });
+        }
+    }
 }
 #[derive(Clone)]
 struct TrackedFact {

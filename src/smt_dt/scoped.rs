@@ -11,6 +11,10 @@ impl ExprDatatype {
         Self::build(namespace, Some(arity), true)
     }
 
+    pub(crate) fn scoped_unbounded(namespace: &str) -> Self {
+        Self::build(namespace, None, true)
+    }
+
     pub(crate) fn register_nonces(&mut self, count: usize) {
         let mut used: BTreeSet<_> = self.variables.ids.keys().cloned().collect();
         let mut index = 1;

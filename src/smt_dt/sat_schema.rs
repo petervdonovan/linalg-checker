@@ -27,9 +27,13 @@ pub(crate) struct Syntax {
     pub kinds: Vec<Kind>,
 }
 impl Syntax {
+    #[cfg(test)]
     pub fn new(c: &ExprDatatype, cap: usize, n: usize) -> Self {
+        Self::with_arity(c, cap, n, c.max_finop_arity().unwrap())
+    }
+
+    pub fn with_arity(c: &ExprDatatype, cap: usize, n: usize, arity: usize) -> Self {
         let s = &c.schema;
-        let arity = c.max_finop_arity().unwrap();
         let mut leaves = Vec::new();
         for name in ["BoolType", "NatType", "IntType", "RealType"] {
             leaves.push((Type, app(&s.ty, name, &[])));
@@ -267,26 +271,7 @@ impl Syntax {
         if let Some(i) = self.leaves.iter().position(|(_, leaf)| leaf == v) {
             return Ok(Part::Leaf(i, 0));
         }
-        let mut args = Vec::new();
-        if name == "Finite" {
-            let mut list = field(v, 1)?;
-            while list.num_children() == 2 {
-                args.push(field(&list, 0)?);
-                list = field(&list, 1)?;
-            }
-        } else {
-            for node in v.children() {
-                let Some(child) = node.as_datatype() else {
-                    continue;
-                };
-                if [&c.schema.expr, &c.schema.ty, &c.schema.list]
-                    .iter()
-                    .any(|sort| sort.sort == child.get_sort())
-                {
-                    args.push(child);
-                }
-            }
-        }
+        let args = c.sat_children(v, name == "Finite")?;
         // The list length refines the result sort of cons, and selects the
         // literal's legal shape. Large concrete inputs may exceed the budget.
         let list_len = |mut list: Datatype| -> Result<usize, Error> {
@@ -308,6 +293,9 @@ impl Syntax {
             .enumerate()
             .filter(|(_, h)| h.name == name)
         {
+            if h.variadic && args.len() > h.fields.len() {
+                continue;
+            }
             if let Some(n) = length
                 && !(h.kind == List(n) || h.fields.first() == Some(&List(n)))
             {
@@ -317,7 +305,7 @@ impl Syntax {
                 return Ok(Part::Compound(Some(i), args));
             }
         }
-        if length.is_some() || name == "Bound" {
+        if length.is_some() || matches!(name, "Bound" | "Finite") {
             return Ok(Part::Compound(None, args));
         }
         Err(Error::Malformed("unknown scoped SAT constructor"))
@@ -332,22 +320,18 @@ impl ExprDatatype {
     pub(crate) fn literal(&self, n: u64) -> Datatype {
         self.node("NatLiteral", &[self.natural(n)])
     }
-}
 
-#[cfg(test)]
-impl ExprDatatype {
-    pub(crate) fn occurrence_count(&self, value: &Datatype) -> usize {
-        let name = value.decl().name();
-        if name.ends_with(".Finite") {
-            let mut args = field(value, 1).unwrap();
-            let mut count = 1;
-            while args.num_children() == 2 {
-                count += self.occurrence_count(&field(&args, 0).unwrap());
-                args = field(&args, 1).unwrap();
+    fn sat_children(&self, value: &Datatype, finite: bool) -> Result<Vec<Datatype>, Error> {
+        if finite {
+            let mut list = field(value, 1)?;
+            let mut children = Vec::new();
+            while list.num_children() == 2 {
+                children.push(field(&list, 0)?);
+                list = field(&list, 1)?;
             }
-            return count;
+            return Ok(children);
         }
-        let children = value
+        Ok(value
             .children()
             .into_iter()
             .filter_map(|c| c.as_datatype())
@@ -356,11 +340,38 @@ impl ExprDatatype {
                     .iter()
                     .any(|s| s.sort == c.get_sort())
             })
-            .collect::<Vec<_>>();
-        usize::from(!children.is_empty())
-            + children
-                .iter()
-                .map(|c| self.occurrence_count(c))
-                .sum::<usize>()
+            .collect())
     }
+
+    pub(crate) fn sat_size(&self, value: &Datatype) -> Result<SatSize, Error> {
+        let finite = value.decl().name().ends_with(".Finite");
+        let children = self.sat_children(value, finite)?;
+        let mut size = SatSize {
+            occurrences: usize::from(finite || !children.is_empty()),
+            finop_arity: if finite { children.len() } else { 0 },
+            type_occurrences: 0,
+        };
+        for child in children {
+            let child = self.sat_size(&child)?;
+            size.occurrences += child.occurrences;
+            size.finop_arity = size.finop_arity.max(child.finop_arity);
+            size.type_occurrences = size.type_occurrences.max(child.type_occurrences);
+        }
+        if self.schema.ty.sort == value.get_sort() {
+            size.type_occurrences = size.occurrences;
+        }
+        Ok(size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn occurrence_count(&self, value: &Datatype) -> usize {
+        self.sat_size(value).unwrap().occurrences
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SatSize {
+    pub occurrences: usize,
+    pub finop_arity: usize,
+    pub type_occurrences: usize,
 }

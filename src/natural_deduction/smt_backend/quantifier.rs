@@ -125,7 +125,10 @@ pub(super) fn checked_judgment_formula(
         .map_err(|_| invalid())?;
     // The registered judgment carries the authoritative normalized roots.
     // Compare types in that syntax so alpha-renaming of internal binders is immaterial.
-    let mut codec = ExprDatatype::scoped("nd_judgment_replay", codec.max_finop_arity().unwrap());
+    let mut codec = match codec.max_finop_arity() {
+        Some(arity) => ExprDatatype::scoped("nd_judgment_replay", arity),
+        None => ExprDatatype::scoped_unbounded("nd_judgment_replay"),
+    };
     if codec.encode_scoped_type(&actual)? != codec.encode_scoped_type(&ty)? {
         return Err(invalid());
     }
