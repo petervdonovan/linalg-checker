@@ -1255,6 +1255,20 @@ mod tests {
     }
 
     #[test]
+    fn rendered_logic_reparses_with_the_same_scope() {
+        for input in [
+            r"P \lor Q \land R \implies \neg(S \iff T)",
+            r"\forall x \in \mathbb{R}, x > 0 \land x < 2, (\exists y, x = y \lor x \notin S)",
+            r"(\bigvee_{i=1}^{n}(P_i \land Q_i)) \lor R",
+        ] {
+            let original = super::expr(&parse(input).unwrap()).unwrap();
+            let rendered = original.as_latex().to_string();
+            let reparsed = super::expr(&parse(&rendered).unwrap()).unwrap();
+            assert_eq!(reparsed, original, "{rendered}");
+        }
+    }
+
+    #[test]
     fn parses_literals_variables_and_annotations() {
         expect!["42\nx\n\\hat{x}_{\\text{i}}^{\\prime}\n\\tilde{x}\n\\vec{x}"].assert_eq(&format!(
             "{}\n{}\n{}\n{}\n{}",
@@ -1612,13 +1626,14 @@ mod tests {
 
     #[test]
     fn parses_boolean_finite_operators_with_standard_precedence() {
-        expect!["P \\lor Q \\land R \\lor S\nP \\land \\left(Q \\lor R\\right)"].assert_eq(
-            &format!(
-                "{}\n{}",
-                round_trip(r"P \lor Q \land R \lor S").unwrap(),
-                round_trip(r"P \land (Q \lor R)").unwrap(),
-            ),
-        );
+        expect![[r#"
+            P \lor \left(Q \land R\right) \lor S
+            P \land \left(Q \lor R\right)"#]]
+        .assert_eq(&format!(
+            "{}\n{}",
+            round_trip(r"P \lor Q \land R \lor S").unwrap(),
+            round_trip(r"P \land (Q \lor R)").unwrap(),
+        ));
 
         let parsed = parse(r"P \lor Q \land R \lor S").unwrap();
         let expression = super::expr(&parsed).unwrap();

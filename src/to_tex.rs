@@ -7,39 +7,62 @@ use crate::{
 
 impl<Metadata> fmt::Display for AsLatex<Metadata> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        expr_with_mode(f, &self.e, self.verbose)
+        expr_body(f, &self.e, self.mode)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    Display,
+    Internal,
+    Verbose,
 }
 
 pub struct AsLatex<Metadata> {
     e: Expr<Metadata>,
-    verbose: bool,
+    mode: RenderMode,
 }
 
 impl<Metadata> Expr<Metadata> {
     pub fn as_latex(&self) -> AsLatex<Metadata> {
         AsLatex {
             e: self.clone(),
-            verbose: false,
+            mode: RenderMode::Display,
+        }
+    }
+
+    // Preserve the formatting used for internal side-condition comparisons.
+    pub(crate) fn as_latex_internal(&self) -> AsLatex<Metadata> {
+        AsLatex {
+            e: self.clone(),
+            mode: RenderMode::Internal,
         }
     }
 
     pub fn as_latex_verbose(&self) -> AsLatex<Metadata> {
         AsLatex {
             e: self.clone(),
-            verbose: true,
+            mode: RenderMode::Verbose,
         }
     }
 }
 
 pub fn expr<Metadata>(f: &mut fmt::Formatter<'_>, e: &Expr<Metadata>) -> fmt::Result {
-    expr_with_mode(f, e, false)
+    expr_body(f, e, RenderMode::Display)
 }
 
-fn expr_with_mode<Metadata>(
+fn nested_expr<Metadata>(
     f: &mut fmt::Formatter<'_>,
     e: &Expr<Metadata>,
-    verbose: bool,
+    mode: RenderMode,
+) -> fmt::Result {
+    grouped_expr(f, e, false, mode)
+}
+
+fn expr_body<Metadata>(
+    f: &mut fmt::Formatter<'_>,
+    e: &Expr<Metadata>,
+    mode: RenderMode,
 ) -> fmt::Result {
     match &e.raw {
         crate::RawExpr::SetComprehension {
@@ -50,45 +73,45 @@ fn expr_with_mode<Metadata>(
             write!(f, r"\left\{{")?;
             variable(f, binder)?;
             write!(f, r" \in ")?;
-            type_expr(f, domain, verbose)?;
+            type_expr(f, domain, mode)?;
             write!(f, " : ")?;
-            expr_with_mode(f, predicate, verbose)?;
+            nested_expr(f, predicate, mode)?;
             write!(f, r"\right\}}")
         }
         crate::RawExpr::Hole => write!(f, r"\square"),
         crate::RawExpr::Ellipsis => write!(f, r"\ldots"),
-        crate::RawExpr::ImplicitDimension(dimension) if verbose => {
+        crate::RawExpr::ImplicitDimension(dimension) if mode == RenderMode::Verbose => {
             write!(f, "@{}", dimension.nonce_id())
         }
         crate::RawExpr::ImplicitDimension(_) => {
             panic!("implicit dimension leaves cannot be rendered in ordinary TeX")
         }
-        crate::RawExpr::BoundNatural(index) if verbose => {
+        crate::RawExpr::BoundNatural(index) if mode == RenderMode::Verbose => {
             write!(f, r"\#{}", index.get())
         }
         crate::RawExpr::BoundNatural(_) => {
             panic!("bound natural indices are internal and cannot be rendered")
         }
-        crate::RawExpr::IdentityMatrix { dimension } if verbose => {
+        crate::RawExpr::IdentityMatrix { dimension } if mode == RenderMode::Verbose => {
             write!(f, "I_{{@{}}}", dimension.nonce_id())
         }
         crate::RawExpr::IdentityMatrix { .. } => write!(f, "I"),
         crate::RawExpr::StandardBasis { index, dimension } => {
             write!(f, "e_{{")?;
-            expr_with_mode(f, index, verbose)?;
-            if verbose {
+            nested_expr(f, index, mode)?;
+            if mode == RenderMode::Verbose {
                 write!(f, ",@{}", dimension.nonce_id())?;
             }
             write!(f, "}}")
         }
-        crate::RawExpr::ZeroMatrix { rows, cols } if verbose => write!(
+        crate::RawExpr::ZeroMatrix { rows, cols } if mode == RenderMode::Verbose => write!(
             f,
             r"\mathbb{{0}}_{{@{},@{}}}",
             rows.nonce_id(),
             cols.nonce_id()
         ),
         crate::RawExpr::ZeroMatrix { .. } => write!(f, r"\mathbb{{0}}"),
-        crate::RawExpr::Type(ty) => type_expr(f, ty, verbose),
+        crate::RawExpr::Type(ty) => type_expr(f, ty, mode),
         crate::RawExpr::Variable(v) => variable(f, v),
         crate::RawExpr::NatLiteral(value) => write!(f, "{value}"),
         crate::RawExpr::BoolLiteral(value) => write!(
@@ -97,21 +120,16 @@ fn expr_with_mode<Metadata>(
             if *value { "true" } else { "false" }
         ),
         crate::RawExpr::EmptySet => write!(f, r"\emptyset"),
-        crate::RawExpr::Matrix(value) => matrix(f, value, verbose),
+        crate::RawExpr::Matrix(value) => matrix(f, value, mode),
         crate::RawExpr::Monop(Monop::Not, e)
             if matches!(e.raw, crate::RawExpr::Binop(Binop::ElementOf, _, _)) =>
         {
             let crate::RawExpr::Binop(Binop::ElementOf, left, right) = &e.raw else {
                 unreachable!()
             };
-            grouped_expr(f, left, precedence(left) <= Precedence::Comparison, verbose)?;
+            grouped_expr(f, left, precedence(left) <= Precedence::Comparison, mode)?;
             write!(f, r" \notin ")?;
-            grouped_expr(
-                f,
-                right,
-                precedence(right) <= Precedence::Comparison,
-                verbose,
-            )
+            grouped_expr(f, right, precedence(right) <= Precedence::Comparison, mode)
         }
         crate::RawExpr::Monop(op, e) => monop(f, op, |f| {
             let grouped = match op {
@@ -120,7 +138,7 @@ fn expr_with_mode<Metadata>(
                 Monop::Inverse | Monop::Transpose => precedence(e) < Precedence::Power,
                 _ => false,
             };
-            grouped_expr(f, e, grouped, verbose)
+            grouped_expr(f, e, grouped, mode)
         }),
         crate::RawExpr::Binop(op, e0, e1) => binop(
             f,
@@ -135,7 +153,7 @@ fn expr_with_mode<Metadata>(
                             && precedence(e0) < Precedence::SetIntersection)
                         || (matches!(op, Binop::ElementOf | Binop::InDomain)
                             && precedence(e0) <= Precedence::Comparison),
-                    verbose,
+                    mode,
                 )
             },
             |f| {
@@ -153,27 +171,27 @@ fn expr_with_mode<Metadata>(
                                 )))
                         || (matches!(op, Binop::SetDifference)
                             && precedence(e1) <= Precedence::SetIntersection),
-                    verbose,
+                    mode,
                 )
             },
         ),
         crate::RawExpr::Triop(op, e0, e1, e2) => triop(
             f,
             op,
-            |f| expr_with_mode(f, e0, verbose),
-            |f| expr_with_mode(f, e1, verbose),
-            |f| expr_with_mode(f, e2, verbose),
+            |f| nested_expr(f, e0, mode),
+            |f| nested_expr(f, e1, mode),
+            |f| nested_expr(f, e2, mode),
         ),
-        crate::RawExpr::Finop(op, exprs) => finop(f, op, exprs.iter(), verbose),
-        crate::RawExpr::CmpChain(chain) => cmp_chain(f, chain, verbose),
-        crate::RawExpr::LogicChain(chain) => logic_chain(f, chain, verbose),
+        crate::RawExpr::Finop(op, exprs) => finop(f, op, exprs.iter(), mode),
+        crate::RawExpr::CmpChain(chain) => cmp_chain(f, chain, mode),
+        crate::RawExpr::LogicChain(chain) => logic_chain(f, chain, mode),
         crate::RawExpr::Seqop(op, range, body) => seqop(
             f,
             op,
             &range.index_variable.name,
-            |f| expr_with_mode(f, &range.from, verbose),
-            |f| expr_with_mode(f, &range.to, verbose),
-            |f| grouped_expr(f, body, precedence(body) <= Precedence::Addition, verbose),
+            |f| nested_expr(f, &range.from, mode),
+            |f| nested_expr(f, &range.to, mode),
+            |f| grouped_expr(f, body, precedence(body) <= Precedence::Addition, mode),
         ),
     }
 }
@@ -181,7 +199,7 @@ fn expr_with_mode<Metadata>(
 fn matrix<Metadata>(
     f: &mut fmt::Formatter<'_>,
     matrix: &Matrix<Expr<Metadata>>,
-    verbose: bool,
+    mode: RenderMode,
 ) -> fmt::Result {
     let expected_elements = matrix
         .rows
@@ -206,7 +224,7 @@ fn matrix<Metadata>(
             if column > 0 {
                 write!(f, " & ")?;
             }
-            expr_with_mode(f, &matrix.at(row, column), verbose)?;
+            nested_expr(f, &matrix.at(row, column), mode)?;
         }
     }
     write!(f, r"\end{{bmatrix}}")
@@ -216,12 +234,21 @@ fn grouped_expr<Metadata>(
     f: &mut fmt::Formatter<'_>,
     e: &Expr<Metadata>,
     grouped: bool,
-    verbose: bool,
+    mode: RenderMode,
 ) -> fmt::Result {
+    let grouped = grouped
+        || (mode == RenderMode::Display
+            && matches!(
+                e.raw,
+                crate::RawExpr::Finop(Finop::And | Finop::Or | Finop::Forall | Finop::Exists, _)
+                    | crate::RawExpr::LogicChain(_)
+                    | crate::RawExpr::Monop(Monop::Not, _)
+                    | crate::RawExpr::Seqop(SeqOp::BigOr, _, _)
+            ));
     if grouped {
         write!(f, r"\left(")?;
     }
-    expr_with_mode(f, e, verbose)?;
+    expr_body(f, e, mode)?;
     if grouped {
         write!(f, r"\right)")?;
     }
@@ -272,12 +299,12 @@ fn precedence<Metadata>(e: &Expr<Metadata>) -> Precedence {
 fn type_expr<Metadata>(
     f: &mut fmt::Formatter<'_>,
     ty: &TypeExpr<Metadata>,
-    verbose: bool,
+    mode: RenderMode,
 ) -> fmt::Result {
     match ty {
         TypeExpr::Set(element) => {
             write!(f, r"\operatorname{{Set}}(")?;
-            type_expr(f, element, verbose)?;
+            type_expr(f, element, mode)?;
             write!(f, ")")
         }
         TypeExpr::Bool => write!(f, r"\mathbb{{B}}"),
@@ -286,21 +313,21 @@ fn type_expr<Metadata>(
         TypeExpr::Real => write!(f, r"\mathbb{{R}}"),
         TypeExpr::Matrix(rows, cols) if matches!(cols.raw, crate::RawExpr::NatLiteral(1)) => {
             write!(f, r"\mathbb{{R}}^{{")?;
-            expr_with_mode(f, rows, verbose)?;
+            nested_expr(f, rows, mode)?;
             write!(f, "}}")
         }
         TypeExpr::Matrix(rows, cols) => {
             write!(f, r"\mathbb{{R}}^{{")?;
-            expr_with_mode(f, rows, verbose)?;
+            nested_expr(f, rows, mode)?;
             write!(f, r" \times ")?;
-            expr_with_mode(f, cols, verbose)?;
+            nested_expr(f, cols, mode)?;
             write!(f, "}}")
         }
         TypeExpr::Seq(element, size) => {
             write!(f, r"\operatorname{{Seq}}_{{")?;
-            expr_with_mode(f, size, verbose)?;
+            nested_expr(f, size, mode)?;
             write!(f, "}}(")?;
-            expr_with_mode(f, element, verbose)?;
+            nested_expr(f, element, mode)?;
             write!(f, ")")
         }
     }
@@ -459,7 +486,7 @@ fn finop<'a, Metadata: 'a, I>(
     f: &mut fmt::Formatter<'_>,
     op: &Finop,
     exprs: I,
-    verbose: bool,
+    mode: RenderMode,
 ) -> fmt::Result
 where
     I: IntoIterator<Item = &'a Expr<Metadata>>,
@@ -485,7 +512,7 @@ where
             if index > 0 {
                 write!(f, ", ")?;
             }
-            grouped_expr(f, expression, is_quantifier_expression(expression), verbose)?;
+            grouped_expr(f, expression, is_quantifier_expression(expression), mode)?;
         }
         return Ok(());
     }
@@ -500,7 +527,7 @@ where
             && index > 0
         {
             write!(f, " - ")?;
-            grouped_expr(f, inner, precedence(inner) <= Precedence::Addition, verbose)?;
+            grouped_expr(f, inner, precedence(inner) <= Precedence::Addition, mode)?;
             continue;
         }
 
@@ -519,7 +546,13 @@ where
             Finop::Forall | Finop::Exists => unreachable!(),
             _ => false,
         };
-        grouped_expr(f, expression, grouped, verbose)?;
+        let nested_arithmetic = mode == RenderMode::Display
+            && matches!(
+                (op, &expression.raw),
+                (Finop::Plus, crate::RawExpr::Finop(Finop::Plus, _))
+                    | (Finop::Times, crate::RawExpr::Finop(Finop::Times, _))
+            );
+        grouped_expr(f, expression, grouped || nested_arithmetic, mode)?;
     }
 
     match op {
@@ -539,13 +572,13 @@ fn is_quantifier_expression<Metadata>(expression: &Expr<Metadata>) -> bool {
 fn cmp_chain<Metadata>(
     f: &mut fmt::Formatter<'_>,
     chain: &CmpChain<Metadata>,
-    verbose: bool,
+    mode: RenderMode,
 ) -> fmt::Result {
     grouped_expr(
         f,
         &chain.start,
         precedence(&chain.start) <= Precedence::Comparison,
-        verbose,
+        mode,
     )?;
     for (op, expression) in &chain.assertions {
         write!(f, " {} ", cmp_symbol(op))?;
@@ -553,7 +586,7 @@ fn cmp_chain<Metadata>(
             f,
             expression,
             precedence(expression) <= Precedence::Comparison,
-            verbose,
+            mode,
         )?;
     }
     Ok(())
@@ -562,13 +595,13 @@ fn cmp_chain<Metadata>(
 fn logic_chain<Metadata>(
     f: &mut fmt::Formatter<'_>,
     chain: &LogicChain<Metadata>,
-    verbose: bool,
+    mode: RenderMode,
 ) -> fmt::Result {
     grouped_expr(
         f,
         &chain.start,
         precedence(&chain.start) <= Precedence::Logic,
-        verbose,
+        mode,
     )?;
     for (op, expression) in &chain.assertions {
         write!(f, " {} ", logic_symbol(op))?;
@@ -576,7 +609,7 @@ fn logic_chain<Metadata>(
             f,
             expression,
             precedence(expression) <= Precedence::Logic,
-            verbose,
+            mode,
         )?;
     }
     Ok(())
@@ -1068,8 +1101,11 @@ mod tests {
     }
 
     #[test]
-    fn test_associative_operators_do_not_add_grouping() {
-        expect!["x + y + z\nx y z"].assert_eq(&format!(
+    fn test_nested_sums_and_products_are_grouped() {
+        expect![[r#"
+            x + \left(y + z\right)
+            x \left(y z\right)"#]]
+        .assert_eq(&format!(
             "{}\n{}",
             as_latex(RawExpr::Finop(
                 Finop::Plus,
@@ -1177,12 +1213,27 @@ mod tests {
 
     #[test]
     fn test_logic_chain() {
-        expect!["P \\implies Q \\iff R"].assert_eq(&as_latex(RawExpr::LogicChain(LogicChain {
-            start: variable_expr("P"),
+        let expression = Expr::new(RawExpr::LogicChain(LogicChain {
+            start: Expr::new(RawExpr::Finop(
+                Finop::Or,
+                vec![variable_expr("P"), variable_expr("S")],
+            )),
             assertions: vec![
                 (Logic::Imp, variable_expr("Q")),
                 (Logic::Iff, variable_expr("R")),
             ],
-        })))
+        }));
+        assert_eq!(
+            expression.as_latex().to_string(),
+            r"\left(P \lor S\right) \implies Q \iff R"
+        );
+        assert_eq!(
+            expression.as_latex_internal().to_string(),
+            r"P \lor S \implies Q \iff R"
+        );
+        assert_eq!(
+            expression.as_latex_verbose().to_string(),
+            r"P \lor S \implies Q \iff R"
+        );
     }
 }

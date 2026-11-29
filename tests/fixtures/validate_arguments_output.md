@@ -1695,7 +1695,7 @@ $$
 
 Given:
 
-- $\forall t \in \mathbb{R}, t > 0 \land t < 2, t = t$
+- $\forall t \in \mathbb{R}, \left(t > 0 \land t < 2\right), t = t$
 - $1 > 0 \land 3 > 0$
 - $1 < 2 \land 3 < 4$
 
@@ -1716,13 +1716,13 @@ This statement is already established in the current context.
 
    Supporting facts:
 
-   - $\forall t \in \mathbb{R}, t > 0 \land t < 2, t = t$
+   - $\forall t \in \mathbb{R}, \left(t > 0 \land t < 2\right), t = t$
    - $1 > 0 \land 3 > 0$
    - $1 < 2 \land 3 < 4$
 
    Proof tree:
 
    $$
-   \dfrac{\forall t \in \mathbb{R}, t > 0 \land t < 2, t = t \qquad \dfrac{\dfrac{1 > 0 \land 3 > 0}{1 > 0}\;(\land E_{1}) \qquad \dfrac{1 < 2 \land 3 < 4}{1 < 2}\;(\land E_{1})}{1 > 0 \land 1 < 2}\;(\land I)}{1 = 1}\;(\forall E)
+   \dfrac{\forall t \in \mathbb{R}, \left(t > 0 \land t < 2\right), t = t \qquad \dfrac{\dfrac{1 > 0 \land 3 > 0}{1 > 0}\;(\land E_{1}) \qquad \dfrac{1 < 2 \land 3 < 4}{1 < 2}\;(\land E_{1})}{1 > 0 \land 1 < 2}\;(\land I)}{1 = 1}\;(\forall E)
    $$
    </details>

@@ -78,7 +78,7 @@ unary operator remains after concrete elaboration
 
 # A nested quantified statement under conjunction
 
-WTS $\forall x \in \mathbb{R}, \left(\exists y \in \mathbb{R}, x = y\right) \land x = x$
+WTS $\forall x \in \mathbb{R}, \left(\left(\exists y \in \mathbb{R}, x = y\right) \land x = x\right)$
 
 <details>
 <summary>Inconclusive</summary>
@@ -234,7 +234,7 @@ Given:
 - $\vec{v}_{2} \in \mathbb{R}^{2}$
 - $\det(\begin{bmatrix}\vec{v}_{1} & \vec{v}_{2}\end{bmatrix}) \ne 0$
 
-WTS $\forall a \in \mathbb{R}, b \in \mathbb{R}, a \vec{v}_{1} + b \vec{v}_{2} = \mathbb{0} \implies a = 0 \land b = 0$
+WTS $\forall a \in \mathbb{R}, b \in \mathbb{R}, \left(a \vec{v}_{1} + b \vec{v}_{2} = \mathbb{0} \implies \left(a = 0 \land b = 0\right)\right)$
 
 <details>
 <summary>Inconclusive</summary>
@@ -242,7 +242,7 @@ WTS $\forall a \in \mathbb{R}, b \in \mathbb{R}, a \vec{v}_{1} + b \vec{v}_{2} =
 subscripted expression is not a sequence
 </details>
 
-1. $a \vec{v}_{1} + b \vec{v}_{2} = \mathbb{0} \implies a = 0 \land b = 0$
+1. $a \vec{v}_{1} + b \vec{v}_{2} = \mathbb{0} \implies \left(a = 0 \land b = 0\right)$
 
 # A matrix square-root identity with unverified existence
 

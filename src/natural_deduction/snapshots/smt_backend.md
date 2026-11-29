@@ -138,7 +138,7 @@ Context:
 - $q$
 - $r$
 
-Goal: $p \land q \land r$
+Goal: $p \land \left(q \land r\right)$
 
 Limits: 1 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -152,7 +152,7 @@ Context:
 - $q$
 - $r$
 
-Goal: $p \land q \land r$
+Goal: $p \land \left(q \land r\right)$
 
 Limits: 2 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -171,7 +171,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{p \qquad \dfrac{q \qquad r}{q \land r}\;(\land I)}{p \land q \land r}\;(\land I)
+\dfrac{p \qquad \dfrac{q \qquad r}{q \land r}\;(\land I)}{p \land \left(q \land r\right)}\;(\land I)
 $$
 
 # Flat conjunction: capacity two
@@ -225,7 +225,7 @@ Context:
 - $p$
 - $q$
 
-Goal: $p \land q \land p \land q$
+Goal: $\left(p \land q\right) \land \left(p \land q\right)$
 
 Limits: 2 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -243,7 +243,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad \dfrac{p \qquad q}{p \land q}\;(\land I)}{p \land q \land p \land q}\;(\land I)
+\dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad \dfrac{p \qquad q}{p \land q}\;(\land I)}{\left(p \land q\right) \land \left(p \land q\right)}\;(\land I)
 $$
 
 # Shared descendant: insufficient distinct-node budget
@@ -255,7 +255,7 @@ Context:
 - $r$
 - $s$
 
-Goal: $p \land q \land r \land p \land q \land s$
+Goal: $\left(\left(p \land q\right) \land r\right) \land \left(\left(p \land q\right) \land s\right)$
 
 Limits: 3 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 5 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -270,7 +270,7 @@ Context:
 - $r$
 - $s$
 
-Goal: $p \land q \land r \land p \land q \land s$
+Goal: $\left(\left(p \land q\right) \land r\right) \land \left(\left(p \land q\right) \land s\right)$
 
 Limits: 4 rule slots, 3 premises per inference, finop arity 3, unbounded root dependencies, expression slots 5 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -290,7 +290,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad r}{p \land q \land r}\;(\land I) \qquad \dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad s}{p \land q \land s}\;(\land I)}{p \land q \land r \land p \land q \land s}\;(\land I)
+\dfrac{\dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad r}{\left(p \land q\right) \land r}\;(\land I) \qquad \dfrac{\dfrac{p \qquad q}{p \land q}\;(\land I) \qquad s}{\left(p \land q\right) \land s}\;(\land I)}{\left(\left(p \land q\right) \land r\right) \land \left(\left(p \land q\right) \land s\right)}\;(\land I)
 $$
 
 # Missing contextual premise
@@ -361,7 +361,7 @@ $$
 
 Context:
 
-- $p \land q \land r$
+- $p \land \left(q \land r\right)$
 
 Goal: $r$
 
@@ -369,18 +369,18 @@ Limits: 2 rule slots, 1 premises per inference, finop arity 3, 1 root dependenci
 
 Found proof.
 
-Remaining assumptions (1): $p \land q \land r$.
+Remaining assumptions (1): $p \land \left(q \land r\right)$.
 
 Selected conjunct 2.
 
 Supporting facts:
 
-- $p \land q \land r$
+- $p \land \left(q \land r\right)$
 
 Proof tree:
 
 $$
-\dfrac{\dfrac{p \land q \land r}{q \land r}\;(\land E_{2})}{r}\;(\land E_{2})
+\dfrac{\dfrac{p \land \left(q \land r\right)}{q \land r}\;(\land E_{2})}{r}\;(\land E_{2})
 $$
 
 # Projection under implication introduction
@@ -389,7 +389,7 @@ Context:
 
 (empty)
 
-Goal: $p \land q \implies q$
+Goal: $\left(p \land q\right) \implies q$
 
 Limits: 2 rule slots, 1 premises per inference, finop arity 3, 0 root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -406,7 +406,7 @@ Discharged assumptions:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\left[p \land q\right]^{a_{1}}}{q}\;(\land E_{2})}{p \land q \implies q}\;(\Rightarrow I\,[a_{1}])
+\dfrac{\dfrac{\left[p \land q\right]^{a_{1}}}{q}\;(\land E_{2})}{\left(p \land q\right) \implies q}\;(\Rightarrow I\,[a_{1}])
 $$
 
 # Temporary assumption identity
@@ -441,7 +441,7 @@ Context:
 
 (empty)
 
-Goal: $p \implies p \land p$
+Goal: $p \implies \left(p \land p\right)$
 
 Limits: 2 rule slots, 3 premises per inference, finop arity 3, 0 root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -459,7 +459,7 @@ Discharged assumptions:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{2}}}{p \land p}\;(\land I)}{p \implies p \land p}\;(\Rightarrow I\,[a_{1},a_{2}])
+\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{2}}}{p \land p}\;(\land I)}{p \implies \left(p \land p\right)}\;(\Rightarrow I\,[a_{1},a_{2}])
 $$
 
 # Vacuous inner discharge
@@ -494,7 +494,7 @@ Context:
 
 (empty)
 
-Goal: $p \implies \left(q \implies p \land q\right)$
+Goal: $p \implies \left(q \implies \left(p \land q\right)\right)$
 
 Limits: 3 rule slots, 3 premises per inference, finop arity 3, 0 root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -512,7 +512,7 @@ Discharged assumptions:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad \left[q\right]^{a_{2}}}{p \land q}\;(\land I)}{q \implies p \land q}\;(\Rightarrow I\,[a_{2}])}{p \implies \left(q \implies p \land q\right)}\;(\Rightarrow I\,[a_{1}])
+\dfrac{\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad \left[q\right]^{a_{2}}}{p \land q}\;(\land I)}{q \implies \left(p \land q\right)}\;(\Rightarrow I\,[a_{2}])}{p \implies \left(q \implies \left(p \land q\right)\right)}\;(\Rightarrow I\,[a_{1}])
 $$
 
 # Independent closed branches
@@ -560,7 +560,7 @@ Context:
 
 - $q$
 
-Goal: $p \implies p \land q$
+Goal: $p \implies \left(p \land q\right)$
 
 Limits: 2 rule slots, 3 premises per inference, finop arity 3, 1 root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -581,7 +581,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad q}{p \land q}\;(\land I)}{p \implies p \land q}\;(\Rightarrow I\,[a_{1}])
+\dfrac{\dfrac{\left[p\right]^{a_{1}} \qquad q}{p \land q}\;(\land I)}{p \implies \left(p \land q\right)}\;(\Rightarrow I\,[a_{1}])
 $$
 
 # Root dependency bound zero
@@ -590,7 +590,7 @@ Context:
 
 - $q$
 
-Goal: $p \implies p \land q$
+Goal: $p \implies \left(p \land q\right)$
 
 Limits: 2 rule slots, 3 premises per inference, finop arity 3, 0 root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -706,7 +706,7 @@ Context:
 
 - $q$
 
-Goal: $p \lor q \lor r$
+Goal: $p \lor \left(q \lor r\right)$
 
 Limits: 2 rule slots, 1 premises per inference, finop arity 3, 1 root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -723,7 +723,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{q}{q \lor r}\;(\lor I_{1})}{p \lor q \lor r}\;(\lor I_{2})
+\dfrac{\dfrac{q}{q \lor r}\;(\lor I_{1})}{p \lor \left(q \lor r\right)}\;(\lor I_{2})
 $$
 
 # Disjunction under implication introduction
@@ -732,7 +732,7 @@ Context:
 
 (empty)
 
-Goal: $p \implies p \lor q$
+Goal: $p \implies \left(p \lor q\right)$
 
 Limits: 2 rule slots, 1 premises per inference, finop arity 3, 0 root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -749,7 +749,7 @@ Discharged assumptions:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1})}{p \implies p \lor q}\;(\Rightarrow I\,[a_{1}])
+\dfrac{\dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1})}{p \implies \left(p \lor q\right)}\;(\Rightarrow I\,[a_{1}])
 $$
 
 # Closed implication as a disjunct
@@ -872,7 +872,7 @@ $$
 
 Context:
 
-- $p \lor q \lor p$
+- $p \lor \left(q \lor p\right)$
 
 Goal: $p \lor q$
 
@@ -880,7 +880,7 @@ Limits: 4 rule slots, 3 premises per inference, finop arity 3, unbounded root de
 
 Found proof.
 
-Remaining assumptions (1): $p \lor q \lor p$.
+Remaining assumptions (1): $p \lor \left(q \lor p\right)$.
 
 - Case 1 ($p$): discharged 1 assumption(s).
 - Case 2 ($q \lor p$): discharged 1 assumption(s).
@@ -893,12 +893,12 @@ Discharged assumptions:
 
 Supporting facts:
 
-- $p \lor q \lor p$
+- $p \lor \left(q \lor p\right)$
 
 Proof tree:
 
 $$
-\dfrac{p \lor q \lor p \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1}) \qquad \dfrac{\left[q \lor p\right]^{a_{2}} \qquad \dfrac{\left[q\right]^{a_{3}}}{p \lor q}\;(\lor I_{2}) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1})}{p \lor q}\;(\lor E\,[a_{3},a_{1}])}{p \lor q}\;(\lor E\,[a_{1},a_{2}])
+\dfrac{p \lor \left(q \lor p\right) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1}) \qquad \dfrac{\left[q \lor p\right]^{a_{2}} \qquad \dfrac{\left[q\right]^{a_{3}}}{p \lor q}\;(\lor I_{2}) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1})}{p \lor q}\;(\lor E\,[a_{3},a_{1}])}{p \lor q}\;(\lor E\,[a_{1},a_{2}])
 $$
 
 # Repeated disjuncts
@@ -1038,7 +1038,7 @@ Context:
 
 - $p \implies q$
 
-Goal: $p \land r \implies q$
+Goal: $\left(p \land r\right) \implies q$
 
 Limits: 3 rule slots, 2 premises per inference, finop arity 3, 1 root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -1059,7 +1059,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{p \implies q \qquad \dfrac{\left[p \land r\right]^{a_{1}}}{p}\;(\land E_{1})}{q}\;(\Rightarrow E)}{p \land r \implies q}\;(\Rightarrow I\,[a_{1}])
+\dfrac{\dfrac{p \implies q \qquad \dfrac{\left[p \land r\right]^{a_{1}}}{p}\;(\land E_{1})}{q}\;(\Rightarrow E)}{\left(p \land r\right) \implies q}\;(\Rightarrow I\,[a_{1}])
 $$
 
 # Closed modus ponens
@@ -1068,7 +1068,7 @@ Context:
 
 (empty)
 
-Goal: $\left(p \implies q\right) \land p \implies q$
+Goal: $\left(\left(p \implies q\right) \land p\right) \implies q$
 
 Limits: 4 rule slots, 2 premises per inference, finop arity 3, 0 root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
 
@@ -1086,7 +1086,7 @@ Discharged assumptions:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{2}}}{p \implies q}\;(\land E_{1}) \qquad \dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{1}}}{p}\;(\land E_{2})}{q}\;(\Rightarrow E)}{\left(p \implies q\right) \land p \implies q}\;(\Rightarrow I\,[a_{1},a_{2}])
+\dfrac{\dfrac{\dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{2}}}{p \implies q}\;(\land E_{1}) \qquad \dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{1}}}{p}\;(\land E_{2})}{q}\;(\Rightarrow E)}{\left(\left(p \implies q\right) \land p\right) \implies q}\;(\Rightarrow I\,[a_{1},a_{2}])
 $$
 
 # Implication elimination blocked by dependency bound
@@ -1168,7 +1168,7 @@ Context:
 
 (empty)
 
-Goal: $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies x^{\prime} = 2$
+Goal: $\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies x^{\prime} = 2\right)$
 
 Limits: 3 rule slots, 2 premises per inference, finop arity 3, unbounded root dependencies, expression slots 4 formula, 2 term, 1 type, 30000 ms solver timeout.
 
@@ -1189,7 +1189,7 @@ Discharged assumptions:
 Proof tree:
 
 $$
-\dfrac{\dfrac{\left[w_{\text{3}} = 2\right]^{a_{1}}}{w_{\text{3}} = 2 \implies w_{\text{3}} = 2}\;(\Rightarrow I\,[a_{1}])}{\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies x^{\prime} = 2}\;(\forall I)
+\dfrac{\dfrac{\left[w_{\text{3}} = 2\right]^{a_{1}}}{w_{\text{3}} = 2 \implies w_{\text{3}} = 2}\;(\Rightarrow I\,[a_{1}])}{\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies x^{\prime} = 2\right)}\;(\forall I)
 $$
 
 # Universal reflexivity
@@ -1223,7 +1223,7 @@ $$
 Context:
 
 - $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$
-- $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies p$
+- $\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies p\right)$
 
 Goal: $p$
 
@@ -1233,7 +1233,7 @@ Found proof.
 
 The non-SMT backend found no direct proof from this context.
 
-Remaining assumptions (2): $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$, $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies p$.
+Remaining assumptions (2): $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$, $\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies p\right)$.
 
 Closed the case for $w_{1} \in \mathbb{N}$.
 
@@ -1245,12 +1245,12 @@ Discharged assumptions:
 Supporting facts:
 
 - $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$
-- $\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies p$
+- $\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies p\right)$
 
 Proof tree:
 
 $$
-\dfrac{\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \qquad \dfrac{\dfrac{\forall x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \implies p \qquad \left[w_{\text{1}} \in \mathbb{N}\right]^{a_{2}}}{w_{\text{1}} = 2 \implies p}\;(\forall E) \qquad \left[w_{\text{1}} = 2\right]^{a_{1}}}{p}\;(\Rightarrow E)}{p}\;(\exists E\,[a_{1},a_{2}])
+\dfrac{\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2 \qquad \dfrac{\dfrac{\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies p\right) \qquad \left[w_{\text{1}} \in \mathbb{N}\right]^{a_{2}}}{w_{\text{1}} = 2 \implies p}\;(\forall E) \qquad \left[w_{\text{1}} = 2\right]^{a_{1}}}{p}\;(\Rightarrow E)}{p}\;(\exists E\,[a_{1},a_{2}])
 $$
 
 # Existential introduction blocked by the exact type requirement

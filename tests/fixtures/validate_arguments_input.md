@@ -580,7 +580,7 @@ WTS $x < 2 \land y > 0$
 
 Given:
 
-- $\forall t \in \mathbb{R}, t > 0 \land t < 2, t = t$
+- $\forall t \in \mathbb{R}, \left(t > 0 \land t < 2\right), t = t$
 - $1 > 0 \land 3 > 0$
 - $1 < 2 \land 3 < 4$
 

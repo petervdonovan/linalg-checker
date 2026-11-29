@@ -719,7 +719,7 @@ where
         };
         let condition = SideCondition {
             introduced_variable: introduced_variable.clone(),
-            display_name: source.as_latex().to_string(),
+            display_name: source.as_latex_internal().to_string(),
             introduced_type,
             active_ranges: context.active_ranges.clone(),
             defining_assertions,
@@ -903,7 +903,7 @@ pub(crate) fn assert_compatible<Metadata>(
     let render = |assertions: &[Expr<Metadata>]| {
         assertions
             .iter()
-            .map(|assertion| assertion.as_latex().to_string())
+            .map(|assertion| assertion.as_latex_internal().to_string())
             .collect::<Vec<_>>()
     };
     assert_eq!(
