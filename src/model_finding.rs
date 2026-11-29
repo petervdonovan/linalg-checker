@@ -108,19 +108,23 @@ pub trait ToFromMd {
     where
         Self: Sized,
     {
-        let options = ParseOptions {
-            constructs: Constructs {
-                math_text: true,
-                math_flow: true,
-                ..Constructs::default()
-            },
-            ..ParseOptions::default()
-        };
-        Self::parse_md(&markdown::to_mdast(s, &options).unwrap())
+        Self::parse_md(&parse_markdown(s).unwrap())
     }
 
     fn parse_md(md: &Node) -> Self;
     fn to_md(&self) -> Node;
+}
+
+pub(crate) fn parse_markdown(source: &str) -> Result<Node, markdown::message::Message> {
+    let options = ParseOptions {
+        constructs: Constructs {
+            math_text: true,
+            math_flow: true,
+            ..Constructs::default()
+        },
+        ..ParseOptions::default()
+    };
+    markdown::to_mdast(source, &options)
 }
 
 macro_rules! impl_display {

@@ -1,23 +1,17 @@
 use super::*;
-use ::markdown::mdast::{Heading, Html, InlineMath, List, ListItem, Node, Paragraph, Root};
+use ::markdown::mdast::{Html, InlineMath, List, ListItem, Node, Paragraph};
+
+mod parser;
+pub use parser::ArgumentParseDiagnostic;
+use parser::ArgumentParser;
 
 impl ToFromMd for Argument {
     fn parse_md(md: &Node) -> Self {
-        let children = root_children(md);
-        assert!(
-            matches!(
-                children.first(),
-                Some(Node::Heading(Heading { depth: 1, .. }))
-            ),
-            "argument must start with a level-one heading"
-        );
-        let name = heading_text(&children[0]);
-        let root = parse_goal(&children[1..]);
-        Self {
-            name,
-            root,
-            error: None,
-        }
+        let mut parser = ArgumentParser::default();
+        let argument = parser.parse_argument(root_children(md));
+        parser
+            .finish(argument)
+            .unwrap_or_else(parser::panic_on_error)
     }
 
     fn to_md(&self) -> Node {
@@ -40,29 +34,7 @@ impl ToFromMd for Argument {
 
 impl ToFromMd for Arguments {
     fn parse_md(md: &Node) -> Self {
-        let children = root_children(md);
-        let starts: Vec<_> = children
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| match node {
-                Node::Heading(Heading { depth: 1, .. }) => Some(index),
-                _ => None,
-            })
-            .collect();
-        assert!(!starts.is_empty(), "argument collection is empty");
-        Self(
-            starts
-                .iter()
-                .enumerate()
-                .map(|(index, start)| {
-                    let end = starts.get(index + 1).copied().unwrap_or(children.len());
-                    Argument::parse_md(&Node::Root(Root {
-                        children: children[*start..end].to_vec(),
-                        position: None,
-                    }))
-                })
-                .collect(),
-        )
+        Arguments::try_parse_md(md).unwrap_or_else(parser::panic_on_error)
     }
 
     fn to_md(&self) -> Node {
@@ -86,155 +58,6 @@ impl Display for Arguments {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&render_md(&self.to_md()))
     }
-}
-
-fn parse_goal(nodes: &[Node]) -> Goal {
-    let mut index = 0;
-    let givens = if paragraph_is_label(nodes.get(index), "Given:") {
-        index += 1;
-        let Node::List(List {
-            children,
-            ordered: false,
-            ..
-        }) = nodes
-            .get(index)
-            .unwrap_or_else(|| panic!("Given must be followed by an unordered expression list"))
-        else {
-            panic!("Given must be followed by an unordered expression list")
-        };
-        assert!(!children.is_empty(), "Given list must not be empty");
-        index += 1;
-        children.iter().map(parse_expression_item).collect()
-    } else {
-        Vec::new()
-    };
-    let (conclusion, tactic) = parse_wts(
-        nodes
-            .get(index)
-            .unwrap_or_else(|| panic!("goal must contain WTS")),
-    );
-    index += 1;
-    let steps = if let Some(node) = nodes.get(index) {
-        index += 1;
-        parse_argument_items(node)
-    } else {
-        Vec::new()
-    };
-    assert_eq!(index, nodes.len(), "unexpected content after goal");
-    Goal {
-        givens,
-        conclusion,
-        tactic,
-        steps,
-        validation: StepValidationData::default(),
-    }
-}
-
-fn paragraph_is_label(node: Option<&Node>, expected: &str) -> bool {
-    matches!(
-        node,
-        Some(Node::Paragraph(Paragraph { children, .. }))
-            if matches!(children.as_slice(), [Node::Text(text)] if text.value == expected)
-    )
-}
-
-fn parse_wts(node: &Node) -> (Expr<()>, Option<Tactic>) {
-    let Node::Paragraph(Paragraph { children, .. }) = node else {
-        panic!("WTS must be a paragraph")
-    };
-    let (label, math, tactic) = match children.as_slice() {
-        [Node::Text(label), Node::InlineMath(math)] => (label, math, None),
-        [
-            Node::Text(label),
-            Node::InlineMath(math),
-            Node::Text(tactic_label),
-            Node::InlineMath(variable),
-        ] => {
-            assert_eq!(
-                tactic_label.value, " by induction on ",
-                "unsupported goal tactic"
-            );
-            let parsed =
-                ratex_parser::parse(&variable.value).expect("invalid TeX in induction variable");
-            let variable =
-                crate::from_tex::expr(&parsed).expect("unsupported TeX in induction variable");
-            let RawExpr::Variable(variable) = &variable.raw else {
-                panic!("induction target must be a variable")
-            };
-            (
-                label,
-                math,
-                Some(Tactic::Induction {
-                    variable: variable.clone(),
-                }),
-            )
-        }
-        _ => panic!("WTS must contain one expression and an optional supported tactic"),
-    };
-    assert_eq!(label.value, "WTS ", "goal paragraph must start with WTS");
-    let parsed = ratex_parser::parse(&math.value).expect("invalid TeX in WTS expression");
-    (
-        crate::from_tex::expr(&parsed).expect("unsupported TeX in WTS expression"),
-        tactic,
-    )
-}
-
-fn parse_argument_items(node: &Node) -> Vec<ArgumentItem> {
-    let Node::List(List {
-        children,
-        ordered: true,
-        ..
-    }) = node
-    else {
-        panic!("goal body must be an ordered list")
-    };
-    children.iter().map(parse_argument_item).collect()
-}
-
-fn parse_argument_item(node: &Node) -> ArgumentItem {
-    let Node::ListItem(ListItem { children, .. }) = node else {
-        panic!("argument item must be a list item")
-    };
-    if !is_goal_item(children.first()) {
-        return ArgumentItem::Sentence(ArgumentStep {
-            sentence: parse_step_expression_item(node),
-            validation: StepValidationData::default(),
-        });
-    }
-    ArgumentItem::Goal(parse_goal(children))
-}
-
-fn is_goal_item(node: Option<&Node>) -> bool {
-    is_wts_paragraph(node) || paragraph_is_label(node, "Given:")
-}
-
-fn is_wts_paragraph(node: Option<&Node>) -> bool {
-    matches!(
-        node,
-        Some(Node::Paragraph(Paragraph { children, .. }))
-            if matches!(children.first(), Some(Node::Text(text)) if text.value == "WTS ")
-    )
-}
-
-fn parse_step_expression_item(node: &Node) -> Expr<()> {
-    let Node::ListItem(ListItem { children, .. }) = node else {
-        panic!("expression list contains a non-list-item node")
-    };
-    let [Node::Paragraph(Paragraph { children, .. })] = children.as_slice() else {
-        panic!("proof sentence must contain one paragraph")
-    };
-    let math = children
-        .iter()
-        .filter_map(|child| match child {
-            Node::InlineMath(math) => Some(math),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let [math] = math.as_slice() else {
-        panic!("proof sentence must contain exactly one inline math expression")
-    };
-    let parsed = ratex_parser::parse(&math.value).expect("invalid TeX in Markdown expression");
-    crate::from_tex::expr(&parsed).expect("unsupported TeX in Markdown expression")
 }
 
 fn goal_nodes(goal: &Goal, expressions: &[Expr<()>]) -> Vec<Node> {

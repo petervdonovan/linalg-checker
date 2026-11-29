@@ -20,8 +20,7 @@ use crate::{
     formula::{contains_quantifier, free_variables, is_quantifier, substitute_free_variable},
     model_finding::{
         assert_definitions, assert_natural_assignment, expression_list, extract_model, heading,
-        heading_text, lower_prepared_boolean, parse_expression_item, render_md, root,
-        root_children, z3_boolean,
+        lower_prepared_boolean, render_md, root, root_children, z3_boolean,
     },
     preprocessing::{
         PreparedExpression, prepare_expression, prepare_expression_with_premises, prepare_givens,
@@ -30,6 +29,7 @@ use crate::{
     type_resolver::{MaybeTyped, SymbolicTypeEnvironment, TypeError},
     visit_mut::VisitContext,
 };
+pub use markdown::ArgumentParseDiagnostic;
 
 use crate::deep_clone::deep_clone;
 use crate::natural_deduction::smt_backend::SearchLimits;
