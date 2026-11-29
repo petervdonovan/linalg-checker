@@ -11,6 +11,7 @@ fn bullets(expressions: &[Expr<()>]) -> String {
 impl NaturalDeductionProof {
     fn rule_label(&self) -> &'static str {
         match self {
+            Self::Assoc { .. } => "\\mathrm{assoc}",
             Self::Subst { .. } => "\\mathrm{subst}",
             Self::EqualityReflexivity => "\\mathrm{rfl}",
             Self::Reuse {
@@ -227,6 +228,7 @@ impl NaturalDeductionProof {
             ),
             _ => {
                 let mut text = match inference {
+                    Self::Assoc { .. } => "Regrouped operands by associativity.".to_owned(),
                     Self::UniversalElimination { assignments, .. } => assignments
                         .iter()
                         .map(|(v, e)| format!("- ${} = {}$", v.z3_name(), e.as_latex()))

@@ -531,4 +531,52 @@ fn generated_disjunction_requires_boolean_literal_operands() {
     }
 }
 
+mod associativity;
 mod substitution;
+
+pub(super) fn certificate_values(
+    context: &ProofContext,
+    expressions: &[&Expr<()>],
+) -> Result<(ExprDatatype, Syntax, Vec<Datatype>), SearchError> {
+    use crate::visit::Visit;
+    struct Arity(usize);
+    impl Visit<()> for Arity {
+        fn visit_expr(&mut self, node: &Expr<()>) {
+            if let RawExpr::Finop(_, args) = &node.raw {
+                self.0 = self.0.max(args.len());
+            }
+            crate::visit::visit_expr(self, node);
+        }
+    }
+    let mut arity = Arity(0);
+    for expr in expressions {
+        arity.visit_expr(expr);
+    }
+    let mut codec = ExprDatatype::scoped("proof_certificate", arity.0);
+    let encode = |expr| {
+        codec
+            .encode_checked(
+                context
+                    .check(expr)
+                    .map_err(SearchError::InvalidConclusion)?
+                    .analyzed(),
+            )
+            .map_err(SearchError::from)
+    };
+    let values = expressions
+        .iter()
+        .copied()
+        .map(encode)
+        .collect::<Result<Vec<_>, _>>()?;
+    let cap = values
+        .iter()
+        .map(|v| codec.occurrence_count(v))
+        .max()
+        .unwrap_or(0);
+    let syntax = Syntax::new(&codec, cap, 0);
+    Ok((codec, syntax, values))
+}
+pub(in super::super) fn check_assoc(c: &ProofContext, source: &Expr<()>, goal: &Expr<()>) {
+    let (codec, syntax, values) = certificate_values(c, &[source, goal]).unwrap();
+    assoc::check(&syntax, &codec, &values[0], &values[1]).unwrap();
+}

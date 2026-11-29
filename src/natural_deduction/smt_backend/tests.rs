@@ -101,6 +101,11 @@ pub(super) fn replay(
     conclusion: &Expr<()>,
 ) -> BTreeSet<AssumptionId> {
     match proof {
+        NaturalDeductionProof::Assoc { premise } => {
+            let (source, deps) = replay_input(c, premise);
+            propositional_sat::check_assoc(c, &source, conclusion);
+            deps
+        }
         NaturalDeductionProof::Subst {
             equality,
             source,
@@ -1455,13 +1460,59 @@ fn proof_report(report: Report) {
             let limits = input_limits(&c, &goal, slots, 2);
             (name, c, facts, goal, limits, false)
         });
+    let bound = parse(r"a + b + c + d \leq u");
+    let equality = parse("b + c = t");
+    let rewritten = parse(r"a + t + d \leq u");
+    let assoc_cases = [
+        (
+            "Regroup a conjunction",
+            vec![and(vec![p.clone(), and(vec![atom("q"), atom("r")])])],
+            and(vec![p.clone(), atom("q"), atom("r")]),
+            1,
+            1,
+            3,
+            2,
+        ),
+        (
+            "Regroup a sum before substitution",
+            vec![equality.clone(), bound.clone()],
+            rewritten.clone(),
+            2,
+            2,
+            4,
+            3,
+        ),
+        (
+            "Regrouping and substitution need two slots",
+            vec![equality, bound],
+            rewritten,
+            1,
+            2,
+            4,
+            3,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, facts, goal, slots, premises, arity, formula)| {
+        let c = context_with_naturals(&facts, &["a", "b", "c", "d", "t", "u"]);
+        let limits = SearchLimits {
+            max_finop_arity: arity,
+            expressions: ExpressionLimits {
+                formula,
+                term: 0,
+                ty: 0,
+            },
+            ..limits(slots, premises)
+        };
+        (name, c, facts, goal, limits, false)
+    });
     let options = report.solver_options();
     let mut sections = Vec::new();
     let mut records = Vec::new();
     let mut rows = Vec::new();
     let mut timing_rows = Vec::new();
     for (name, c, facts, goal, mut search_limits, compare_direct) in
-        report_cases.chain(substitution_cases)
+        report_cases.chain(substitution_cases).chain(assoc_cases)
     {
         if matches!(&report,Report::Threads{name:case,..} if case != name) {
             continue;
@@ -1596,7 +1647,7 @@ fn proof_report(report: Report) {
         !matches!(report, Report::Threads { .. }),
         "unknown benchmark case"
     );
-    assert_eq!(rows.len(), 53);
+    assert_eq!(rows.len(), 56);
     if let Report::Bos(mode) = report {
         std::fs::write(
             path.with_extension(format!("bos-{}.timing.csv", mode.name())),

@@ -55,6 +55,9 @@
 | Substitution into both bounds of an interval | SAT |
 | Substitution into a sum using a derived equality | SAT |
 | Substitution of one addend in a repeated sum | SAT |
+| Regroup a conjunction | SAT |
+| Regroup a sum before substitution | SAT |
+| Regrouping and substitution need two slots | UNSAT |
 
 # Contextual reuse
 
@@ -371,7 +374,7 @@ Found proof.
 
 Remaining assumptions (1): $p \land \left(q \land r\right)$.
 
-Selected conjunct 2.
+Selected conjunct 3.
 
 Supporting facts:
 
@@ -380,7 +383,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{p \land \left(q \land r\right)}{q \land r}\;(\land E_{2})}{r}\;(\land E_{2})
+\dfrac{\dfrac{p \land \left(q \land r\right)}{p \land q \land r}\;(\mathrm{assoc})}{r}\;(\land E_{3})
 $$
 
 # Projection under implication introduction
@@ -714,7 +717,7 @@ Found proof.
 
 Remaining assumptions (1): $q$.
 
-Established disjunct 2.
+Regrouped operands by associativity.
 
 Supporting facts:
 
@@ -723,7 +726,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{\dfrac{q}{q \lor r}\;(\lor I_{1})}{p \lor \left(q \lor r\right)}\;(\lor I_{2})
+\dfrac{\dfrac{q}{p \lor q \lor r}\;(\lor I_{2})}{p \lor \left(q \lor r\right)}\;(\mathrm{assoc})
 $$
 
 # Disjunction under implication introduction
@@ -882,14 +885,13 @@ Found proof.
 
 Remaining assumptions (1): $p \lor \left(q \lor p\right)$.
 
-- Case 1 ($p$): discharged 1 assumption(s).
-- Case 2 ($q \lor p$): discharged 1 assumption(s).
+- Case 1 ($p \lor q$): discharged 1 assumption(s).
+- Case 2 ($p$): discharged 1 assumption(s).
 
 Discharged assumptions:
 
-- $a_{1}$: $p$
-- $a_{2}$: $q \lor p$
-- $a_{3}$: $q$
+- $a_{1}$: $p \lor q$
+- $a_{2}$: $p$
 
 Supporting facts:
 
@@ -898,7 +900,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{p \lor \left(q \lor p\right) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1}) \qquad \dfrac{\left[q \lor p\right]^{a_{2}} \qquad \dfrac{\left[q\right]^{a_{3}}}{p \lor q}\;(\lor I_{2}) \qquad \dfrac{\left[p\right]^{a_{1}}}{p \lor q}\;(\lor I_{1})}{p \lor q}\;(\lor E\,[a_{3},a_{1}])}{p \lor q}\;(\lor E\,[a_{1},a_{2}])
+\dfrac{\dfrac{p \lor \left(q \lor p\right)}{\left(p \lor q\right) \lor p}\;(\mathrm{assoc}) \qquad \left[p \lor q\right]^{a_{1}} \qquad \dfrac{\dfrac{p \lor \left(q \lor p\right) \qquad \left[p\right]^{a_{2}} \qquad \left[p\right]^{a_{2}}}{p}\;(\lor E\,[a_{2}])}{p \lor q}\;(\lor I_{1})}{p \lor q}\;(\lor E\,[a_{1},a_{2}])
 $$
 
 # Repeated disjuncts
@@ -921,7 +923,6 @@ Remaining assumptions (1): $p \lor p$.
 Discharged assumptions:
 
 - $a_{1}$: $p$
-- $a_{2}$: $p$
 
 Supporting facts:
 
@@ -930,7 +931,7 @@ Supporting facts:
 Proof tree:
 
 $$
-\dfrac{p \lor p \qquad \left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{2}}}{p}\;(\lor E\,[a_{1},a_{2}])
+\dfrac{p \lor p \qquad \left[p\right]^{a_{1}} \qquad \left[p\right]^{a_{1}}}{p}\;(\lor E\,[a_{1}])
 $$
 
 # Case conclusion already in context
@@ -946,21 +947,9 @@ Limits: 1 rule slots, 3 premises per inference, finop arity 3, unbounded root de
 
 Found proof.
 
-Remaining assumptions (2): $p \lor q$, $r$.
+Remaining assumptions (1): $r$.
 
-- Case 1 ($p$): discharged 0 assumption(s) (vacuous discharge).
-- Case 2 ($q$): discharged 0 assumption(s) (vacuous discharge).
-
-Supporting facts:
-
-- $p \lor q$
-- $r$
-
-Proof tree:
-
-$$
-\dfrac{p \lor q \qquad r \qquad r}{r}\;(\lor E)
-$$
+This statement is already established in the current context.
 
 # Case analysis retains source dependencies
 
@@ -1076,17 +1065,16 @@ Found proof.
 
 Remaining assumptions (0): none.
 
-Discharged 2 assumption(s).
+Discharged 1 assumption(s).
 
 Discharged assumptions:
 
 - $a_{1}$: $\left(p \implies q\right) \land p$
-- $a_{2}$: $\left(p \implies q\right) \land p$
 
 Proof tree:
 
 $$
-\dfrac{\dfrac{\dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{2}}}{p \implies q}\;(\land E_{1}) \qquad \dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{1}}}{p}\;(\land E_{2})}{q}\;(\Rightarrow E)}{\left(\left(p \implies q\right) \land p\right) \implies q}\;(\Rightarrow I\,[a_{1},a_{2}])
+\dfrac{\dfrac{\dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{1}}}{p \implies q}\;(\land E_{1}) \qquad \dfrac{\left[\left(p \implies q\right) \land p\right]^{a_{1}}}{p}\;(\land E_{2})}{q}\;(\Rightarrow E)}{\left(\left(p \implies q\right) \land p\right) \implies q}\;(\Rightarrow I\,[a_{1}])
 $$
 
 # Implication elimination blocked by dependency bound
@@ -1372,3 +1360,70 @@ Proof tree:
 $$
 \dfrac{x = y \qquad x + x = 2}{x + y = 2}\;(\mathrm{subst})
 $$
+
+# Regroup a conjunction
+
+Context:
+
+- $p \land \left(q \land r\right)$
+
+Goal: $p \land q \land r$
+
+Limits: 1 rule slots, 1 premises per inference, finop arity 3, unbounded root dependencies, expression slots 2 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (1): $p \land \left(q \land r\right)$.
+
+Regrouped operands by associativity.
+
+Supporting facts:
+
+- $p \land \left(q \land r\right)$
+
+Proof tree:
+
+$$
+\dfrac{p \land \left(q \land r\right)}{p \land q \land r}\;(\mathrm{assoc})
+$$
+
+# Regroup a sum before substitution
+
+Context:
+
+- $b + c = t$
+- $a + b + c + d \le u$
+
+Goal: $a + t + d \le u$
+
+Limits: 2 rule slots, 2 premises per inference, finop arity 4, unbounded root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+Found proof.
+
+Remaining assumptions (2): $b + c = t$, $a + b + c + d \le u$.
+
+
+
+Supporting facts:
+
+- $b + c = t$
+- $a + b + c + d \le u$
+
+Proof tree:
+
+$$
+\dfrac{b + c = t \qquad \dfrac{a + b + c + d \le u}{a + \left(b + c\right) + d \le u}\;(\mathrm{assoc})}{a + t + d \le u}\;(\mathrm{subst})
+$$
+
+# Regrouping and substitution need two slots
+
+Context:
+
+- $b + c = t$
+- $a + b + c + d \le u$
+
+Goal: $a + t + d \le u$
+
+Limits: 1 rule slots, 2 premises per inference, finop arity 4, unbounded root dependencies, expression slots 3 formula, 0 term, 0 type, 30000 ms solver timeout.
+
+no proof within encoding and budget (1 rule slots, 2 premises, finop arity 4, root dependencies unbounded, expression slots 3 formula, 0 term, 0 type)

@@ -129,39 +129,7 @@ pub(in super::super) fn check_evidence(
     result: &Expr<()>,
     paths: &[Vec<usize>],
 ) -> Result<(), SearchError> {
-    use crate::visit::Visit;
-    struct Arity(usize);
-    impl Visit<()> for Arity {
-        fn visit_expr(&mut self, node: &Expr<()>) {
-            if let RawExpr::Finop(_, args) = &node.raw {
-                self.0 = self.0.max(args.len());
-            }
-            crate::visit::visit_expr(self, node);
-        }
-    }
-    let mut arity = Arity(0);
-    for expr in [equality, source, result] {
-        arity.visit_expr(expr);
-    }
-    let mut codec = ExprDatatype::scoped("subst_certificate", arity.0);
-    let mut encode = |expr| {
-        codec
-            .encode_checked(
-                context
-                    .check(expr)
-                    .map_err(SearchError::InvalidConclusion)?
-                    .analyzed(),
-            )
-            .map_err(SearchError::from)
-    };
-    let eq = encode(equality)?;
-    let from = encode(source)?;
-    let to = encode(result)?;
-    let cap = [&eq, &from, &to]
-        .map(|v| codec.occurrence_count(v))
-        .into_iter()
-        .max()
-        .unwrap();
-    let syntax = Syntax::new(&codec, cap, 0);
-    Rewrite::new(&syntax, &codec, &eq)?.check(&from, &to, paths)
+    let (codec, syntax, values) =
+        super::tests::certificate_values(context, &[equality, source, result])?;
+    Rewrite::new(&syntax, &codec, &values[0])?.check(&values[1], &values[2], paths)
 }

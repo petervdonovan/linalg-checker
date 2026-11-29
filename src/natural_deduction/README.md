@@ -95,6 +95,13 @@ The proof records the replaced occurrence paths, including an empty path for
 a whole-formula replacement. Replay checks them in scoped syntax so that
 substitution under a binder preserves free variables.
 
+One `assoc` inference regroups addition, multiplication, conjunction, or
+disjunction anywhere in a formula while preserving operand order and the
+dependencies of its single premise. For example, regrouping a flat sum as
+`a + (b + c) + d` exposes the middle sum to an ordinary `subst` step using
+`b + c = t`. Each step occupies a proof slot. Empty and unary operators
+retain their explicit grouping.
+
 ### Search limits
 
 Supply all three `ExpressionLimits` in `SearchLimits::expressions`. Each

@@ -1,5 +1,6 @@
 //! Experimental Boolean-only bounded proof search over scoped expression trees.
 use super::*;
+mod assoc;
 mod bos;
 pub(super) use bos::Bos;
 mod instantiation;
@@ -8,14 +9,14 @@ mod propagation;
 pub(super) mod subst;
 mod tree;
 use ProofRule::{
-    AndElimination, AndIntroduction, EqualityReflexivity, ExistentialElimination,
+    AndElimination, AndIntroduction, Assoc, EqualityReflexivity, ExistentialElimination,
     ExistentialIntroduction, ImplicationElimination, ImplicationIntroduction, OrElimination,
     OrIntroduction, Subst, UniversalElimination, UniversalIntroduction,
 };
 use instantiation::Judgment;
 use smt_dt::sat_schema::{Kind, Syntax};
 use tree::{Connective, Tree, operands};
-const RULES: [ProofRule; 12] = [
+const RULES: [ProofRule; 13] = [
     ImplicationIntroduction,
     ImplicationElimination,
     AndIntroduction,
@@ -28,6 +29,7 @@ const RULES: [ProofRule; 12] = [
     ExistentialIntroduction,
     EqualityReflexivity,
     Subst,
+    Assoc,
 ];
 
 fn choose(solver: &Solver, present: &Bool, alternatives: &[Bool]) {
@@ -441,7 +443,7 @@ impl<'a> SatQuery<'a> {
         let arity = self.limits.max_finop_arity;
         let (major, edges) = Tree::symbolic(
             solver,
-            &slot.inference,
+            &Bool::and(&[&slot.inference, &self.rule(i, Assoc).not()]),
             &self.syntax,
             cap,
             Kind::Expr,
@@ -485,14 +487,17 @@ impl<'a> SatQuery<'a> {
         let args = self.rule_operands(i, &instantiate, &major, &edges, &inputs);
         for (rule, tag) in &slot.rules {
             let connective = match rule {
-                ImplicationIntroduction | ImplicationElimination => Connective::Imp,
-                AndIntroduction | AndElimination => Connective::And,
-                OrIntroduction | OrElimination => Connective::Or,
-                UniversalIntroduction | UniversalElimination => Connective::Forall,
-                ExistentialElimination | ExistentialIntroduction => Connective::Exists,
-                EqualityReflexivity | Subst => Connective::Equality,
+                Assoc => None,
+                ImplicationIntroduction | ImplicationElimination => Some(Connective::Imp),
+                AndIntroduction | AndElimination => Some(Connective::And),
+                OrIntroduction | OrElimination => Some(Connective::Or),
+                UniversalIntroduction | UniversalElimination => Some(Connective::Forall),
+                ExistentialElimination | ExistentialIntroduction => Some(Connective::Exists),
+                EqualityReflexivity | Subst => Some(Connective::Equality),
             };
-            solver.assert(tag.implies(major.has_tag(&self.syntax, connective)));
+            if let Some(connective) = connective {
+                solver.assert(tag.implies(major.has_tag(&self.syntax, connective)));
+            }
             if matches!(
                 rule,
                 ImplicationIntroduction
@@ -533,6 +538,10 @@ impl<'a> SatQuery<'a> {
             for (p, ((present, input), needed)) in inputs.iter().zip(required).enumerate() {
                 solver.assert(tag.implies(present.eq(needed)));
                 let matches = match (rule, p) {
+                    (Assoc, 0) => {
+                        input.constrain_assoc(&slot.output, &self.syntax, solver, tag);
+                        Bool::from_bool(true)
+                    }
                     (Subst, 1) => Bool::from_bool(true),
                     (Subst | UniversalElimination, 0) => input.same(&major),
                     (UniversalElimination, 1) | (ExistentialIntroduction, 0 | 1) => {
@@ -1002,7 +1011,14 @@ impl SatQuery<'_> {
                     premises.push(evidence(pos, &derived, &mut ids)?);
                 }
             }
-            let (proof, deps) = if rule == Subst {
+            let (proof, deps) = if rule == Assoc {
+                let [(premise, deps)]: [Evidence; 1] = premises
+                    .try_into()
+                    .map_err(|_| invalid("assoc requires one formula premise"))?;
+                let source = self.selected_formula(model, Some((i, 0)))?;
+                assoc::check(&self.syntax, &self.codec, &source, &raw)?;
+                (NaturalDeductionProof::Assoc { premise }, deps)
+            } else if rule == Subst {
                 let [(equality, mut deps), (source, other)]: [Evidence; 2] = premises
                     .try_into()
                     .map_err(|_| invalid("subst requires two formula premises"))?;
@@ -1054,3 +1070,5 @@ impl SatQuery<'_> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::check_assoc;
