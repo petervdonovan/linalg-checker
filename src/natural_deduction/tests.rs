@@ -1047,3 +1047,47 @@ fn assumption_external_and_scoped_goal_render_as_established_boundaries() {
         assert_eq!(proof.to_tex(&conclusion), "1 > 0");
     }
 }
+
+#[test]
+fn library_instantiation_at_a_witness_stays_in_its_scope() {
+    use smt_backend::{ProofRuleSet, SearchSizing, SmtAxiomSet, find_proof_with_assumptions};
+    let mut parent = ProofContext::default();
+    parent.declare_parameter(variable("n"), TypeExpr::Nat);
+    test_assume(
+        &mut parent,
+        expression(r"\exists u\in\mathbb R^n, u=u"),
+        vec![],
+    );
+    let mut child = parent.clone();
+    child.enter_scope();
+    accept(&mut child, "v=v");
+    let mut axioms = SmtAxiomSet::default();
+    axioms.insert("inner-product").unwrap();
+    let goal = expression(r"v^\top v\ge0");
+    let (checked, derivation) = find_proof_with_assumptions(
+        &child,
+        &goal,
+        &SurfaceInterpreter,
+        SearchSizing::Adaptive(Default::default()),
+        ProofRuleSet::all(),
+        axioms,
+        &Default::default(),
+        None,
+        1,
+    )
+    .unwrap();
+    assert!(
+        derivation
+            .assumptions
+            .contains(&child.witnesses[0].assumption)
+    );
+    assert!(derivation.required_variables.contains(&variable("v")));
+    assert!(derivation.proof.supporting_facts().is_empty());
+    let local = child.record(checked, vec![], vec![derivation]).unwrap();
+    assert!(
+        child
+            .exportable_to(&parent)
+            .iter()
+            .all(|fact| fact.id() != local)
+    );
+}

@@ -73,6 +73,38 @@ fn search(
         &Timings::default(),
     )
 }
+#[test]
+fn rule_selection_controls_implication_elimination() {
+    let p = atom("p");
+    let q = atom("q");
+    let c = context(&[implication(p.clone(), q.clone()), p]);
+    let search = |goal: &Expr<()>, rules| {
+        find_proof_with_rules(
+            &c,
+            goal,
+            &SurfaceInterpreter,
+            limits(1, 2).into(),
+            rules,
+            &Timings::default(),
+        )
+    };
+    let mut rules = ProofRuleSet::none();
+    for disabled in [rules, ProofRuleSet::rewriting()] {
+        assert!(matches!(
+            search(&q, disabled),
+            Err(SearchError::NoProofWithinBounds(_))
+        ));
+    }
+    search(&atom("p"), rules).unwrap();
+    rules.insert(ProofRule::ImplicationElimination);
+    for enabled in [rules, ProofRuleSet::default()] {
+        let (_, proof) = search(&q, enabled).unwrap();
+        assert_eq!(replay(&c, &proof.proof, &q), proof.assumptions);
+    }
+    rules.remove(ProofRule::ImplicationElimination);
+    assert_eq!(rules, ProofRuleSet::none());
+}
+
 fn replay_input(c: &ProofContext, input: &ProofInput) -> (Expr<()>, BTreeSet<AssumptionId>) {
     match input {
         ProofInput::Context(p) => {
@@ -467,7 +499,15 @@ fn contextual_equalities_replay_in_both_orientations() {
 
     let inequality = c.assume(c.check(&parse("y<1")).unwrap(), vec![]).unwrap();
     let goal = parse("x<1");
-    let (_, derivation) = search(&c, &goal, 1, 2).unwrap();
+    let (_, derivation) = find_proof_with_rules(
+        &c,
+        &goal,
+        &SurfaceInterpreter,
+        input_limits(&c, &goal, 1, 2).into(),
+        ProofRuleSet::rewriting(),
+        &Timings::default(),
+    )
+    .unwrap();
     assert!(matches!(derivation.proof, NaturalDeductionProof::Subst {
         equality: ProofInput::Local { ref proof, .. }, ..
     } if matches!(**proof, NaturalDeductionProof::EqualitySymmetry { .. })));
@@ -505,9 +545,15 @@ fn substitutes_equal_vectors_under_norm_in_fixed_and_adaptive_search() {
     let goal = equal(norm("u"), norm("v"));
     let fixed = input_limits(&c, &goal, 2, 3);
     for sizing in [fixed.into(), SearchSizing::Adaptive("0".parse().unwrap())] {
-        let (_, derivation) =
-            find_proof_with_sizing(&c, &goal, &SurfaceInterpreter, sizing, &Timings::default())
-                .unwrap();
+        let (_, derivation) = find_proof_with_rules(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            sizing,
+            ProofRuleSet::all(),
+            &Timings::default(),
+        )
+        .unwrap();
         assert!(matches!(
             derivation.proof,
             NaturalDeductionProof::Subst { .. }
@@ -1957,6 +2003,8 @@ fn inferred_dependencies_reuse_existing_witness_discharge_and_scope_policy() {
         &goal,
         &SurfaceInterpreter,
         input_limits(&child, &goal, 1, 3).into(),
+        ProofRuleSet::all(),
+        Default::default(),
         &Timings::default(),
         Some(&selected),
         3,

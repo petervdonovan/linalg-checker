@@ -2,11 +2,11 @@
 //! dependencies. Inferences and local declarations occupy proof slots.
 //! Contextual facts stay leaves, and finding a proof leaves recording to the caller.
 use super::*;
+mod axioms;
+pub use axioms::SmtAxiomSet;
 mod propositional_sat;
-pub use propositional_sat::find_proof;
 pub(crate) use propositional_sat::find_proof_with_assumptions;
-#[cfg(test)]
-pub(crate) use propositional_sat::find_proof_with_sizing;
+pub use propositional_sat::{find_proof, find_proof_with_rules};
 mod quantifier;
 mod routing;
 use crate::smt_dt::{self, ExprDatatype};
@@ -19,7 +19,7 @@ use z3::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProofRule {
+pub enum ProofRule {
     AndIntroduction,
     AndElimination,
     OrIntroduction,
@@ -34,6 +34,68 @@ enum ProofRule {
     Subst,
     Assoc,
     Comm,
+}
+
+impl ProofRule {
+    const ALL: [ProofRule; 14] = [
+        Self::ImplicationIntroduction,
+        Self::ImplicationElimination,
+        Self::AndIntroduction,
+        Self::AndElimination,
+        Self::OrIntroduction,
+        Self::OrElimination,
+        Self::UniversalIntroduction,
+        Self::ExistentialElimination,
+        Self::UniversalElimination,
+        Self::ExistentialIntroduction,
+        Self::EqualityReflexivity,
+        Self::Subst,
+        Self::Assoc,
+        Self::Comm,
+    ];
+}
+
+/// Selectable SMT inferences. Context premises and their symmetric equality
+/// views remain available independently of the enabled rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofRuleSet([bool; ProofRule::ALL.len()]);
+
+impl ProofRuleSet {
+    pub const fn all() -> Self {
+        Self([true; ProofRule::ALL.len()])
+    }
+
+    pub const fn none() -> Self {
+        Self([false; ProofRule::ALL.len()])
+    }
+
+    pub const fn rewriting() -> Self {
+        use ProofRule::*;
+        let mut rules = Self::none();
+        rules.insert(Subst);
+        rules.insert(EqualityReflexivity);
+        rules.insert(Assoc);
+        rules.insert(Comm);
+        rules
+    }
+
+    pub const fn insert(&mut self, rule: ProofRule) {
+        self.0[rule as usize] = true;
+    }
+
+    pub const fn remove(&mut self, rule: ProofRule) {
+        self.0[rule as usize] = false;
+    }
+
+    pub const fn contains(self, rule: ProofRule) -> bool {
+        self.0[rule as usize]
+    }
+}
+
+impl Default for ProofRuleSet {
+    fn default() -> Self {
+        Self::all()
+    }
 }
 
 fn at_most(bits: &[Bool], bound: usize) -> Bool {

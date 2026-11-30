@@ -17,22 +17,6 @@ use ProofRule::{
 use instantiation::Judgment;
 use smt_dt::sat_schema::{Kind, Syntax};
 use tree::{Connective, Tree, operands};
-const RULES: [ProofRule; 14] = [
-    ImplicationIntroduction,
-    ImplicationElimination,
-    AndIntroduction,
-    AndElimination,
-    OrIntroduction,
-    OrElimination,
-    UniversalIntroduction,
-    ExistentialElimination,
-    UniversalElimination,
-    ExistentialIntroduction,
-    EqualityReflexivity,
-    Subst,
-    Assoc,
-    Comm,
-];
 const ADAPTIVE_TIMEOUT_MS: u32 = 15_000;
 
 fn choose(solver: &Solver, present: &Bool, alternatives: &[Bool]) {
@@ -49,9 +33,16 @@ fn invalid(reason: &str) -> SearchError {
     SearchError::InvalidModel(reason.into())
 }
 
+#[derive(Clone)]
+enum InputOrigin {
+    Context(Premise),
+    Axiom(axioms::Instance),
+    Temporary,
+}
+
 struct Input {
     formula: Option<Tree>, // None for an oversized concrete source
-    premise: Option<Premise>,
+    origin: InputOrigin,
     symmetry_source: Option<Datatype>,
     dependencies: BTreeSet<usize>,
 }
@@ -120,6 +111,9 @@ struct Slot {
 
 #[derive(Clone, Copy)]
 pub(super) struct SolverOptions {
+    pub rules: ProofRuleSet,
+    pub axioms: SmtAxiomSet,
+    direct_axioms: bool,
     pub shortcuts: bool,
     pub bos: Bos,
     pub threads: std::num::NonZeroU32,
@@ -128,6 +122,9 @@ pub(super) struct SolverOptions {
 impl SolverOptions {
     pub fn production() -> Self {
         Self {
+            rules: ProofRuleSet::all(),
+            axioms: Default::default(),
+            direct_axioms: false,
             shortcuts: true,
             bos: Bos::PRODUCTION,
             threads: std::num::NonZeroU32::MIN,
@@ -137,6 +134,7 @@ impl SolverOptions {
 }
 
 struct SatQuery<'a> {
+    enabled_rules: ProofRuleSet,
     shortcuts: bool,
     context: &'a ProofContext,
     checked: CheckedFormula,
@@ -172,6 +170,7 @@ impl<'a> SatQuery<'a> {
             None,
         )
     }
+    #[cfg(test)]
     fn build_with_options(
         context: &'a ProofContext,
         goal: &Expr<()>,
@@ -180,7 +179,28 @@ impl<'a> SatQuery<'a> {
         options: SolverOptions,
         selected_assumptions: Option<&BTreeSet<AssumptionId>>,
     ) -> Result<Self, SearchError> {
+        Ok(Self::build_query(
+            context,
+            goal,
+            interpreter,
+            sizing,
+            options,
+            selected_assumptions,
+        )?
+        .expect("unrestricted test query"))
+    }
+    fn build_query(
+        context: &'a ProofContext,
+        goal: &Expr<()>,
+        interpreter: &impl FormulaInterpreter,
+        sizing: impl Into<SearchSizing>,
+        options: SolverOptions,
+        selected_assumptions: Option<&BTreeSet<AssumptionId>>,
+    ) -> Result<Option<Self>, SearchError> {
         let SolverOptions {
+            rules: enabled_rules,
+            axioms,
+            direct_axioms,
             shortcuts,
             bos,
             threads,
@@ -232,6 +252,7 @@ impl<'a> SatQuery<'a> {
                 .iter()
                 .map(|id| ambient.binary_search(id).unwrap())
                 .collect();
+            let premise = InputOrigin::Context(premise);
             if let Some(reversed) = codec.reversed_equality(&v)? {
                 leaves.push((premise.clone(), v.clone(), deps.clone(), None));
                 leaves.push((premise, reversed, deps, Some(v)));
@@ -246,6 +267,36 @@ impl<'a> SatQuery<'a> {
             .map(|(i, id)| (id, i))
             .collect();
         let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
+        for instance in axioms::instances(axioms, context, &checked, &seeds, &codec)? {
+            if direct_axioms && (instance.depth() > adaptive_slots || !instance.resembles(goal)?) {
+                continue;
+            }
+            let formula = instance.check(context)?;
+            let variables = context.variables_with_types(formula.free_variables().clone());
+            let mut deps: BTreeSet<_> = context
+                .witnesses
+                .iter()
+                .filter(|w| !variables.is_disjoint(&w.variables))
+                .map(|w| indices[&w.assumption])
+                .collect();
+            for id in &instance.shape_sources {
+                let source = context.derivation(*id).expect("visible shape source");
+                deps.extend(source.assumptions.iter().map(|a| indices[a]));
+            }
+            let value = match codec.encode_checked(formula.analyzed()) {
+                Ok(value) => value,
+                Err(smt_dt::Error::ArityLimit { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            leaves.push((InputOrigin::Axiom(instance), value, deps, None));
+        }
+        if direct_axioms
+            && !leaves
+                .iter()
+                .any(|(origin, ..)| matches!(origin, InputOrigin::Axiom(_)))
+        {
+            return Ok(None);
+        }
         let formulas = std::iter::once(&target_value)
             .chain(assumption_values.iter().flatten())
             .chain(leaves.iter().map(|(_, value, _, _)| value));
@@ -320,7 +371,7 @@ impl<'a> SatQuery<'a> {
         for (premise, v, dependencies, symmetry_source) in leaves {
             inputs.push(Input {
                 formula: ground(&v)?,
-                premise: Some(premise),
+                origin: premise,
                 symmetry_source,
                 dependencies,
             });
@@ -354,7 +405,7 @@ impl<'a> SatQuery<'a> {
             formula.require_formula_leaves(&syntax, &non_boolean, &solver);
             inputs.push(Input {
                 formula: Some(formula.clone()),
-                premise: None,
+                origin: InputOrigin::Temporary,
                 symmetry_source: None,
                 dependencies: BTreeSet::from([assumptions.len()]),
             });
@@ -368,9 +419,16 @@ impl<'a> SatQuery<'a> {
         };
         let slots = (0..limits.max_rule_slots)
             .map(|_| {
-                let rules: Vec<_> = RULES
+                let rules: Vec<_> = ProofRule::ALL
                     .iter()
-                    .map(|&rule| (rule, Bool::fresh_const("proof_rule")))
+                    .map(|&rule| {
+                        let selector = if enabled_rules.contains(rule) {
+                            Bool::fresh_const("proof_rule")
+                        } else {
+                            Bool::from_bool(false)
+                        };
+                        (rule, selector)
+                    })
                     .collect();
                 let tags: Vec<_> = rules.iter().map(|(_, tag)| tag.clone()).collect();
                 solver.assert(at_most(&tags, 1));
@@ -414,6 +472,7 @@ impl<'a> SatQuery<'a> {
             assumptions.extend([Some(slot.output.clone()), None]);
         }
         let query = Self {
+            enabled_rules,
             shortcuts,
             context,
             checked,
@@ -437,7 +496,7 @@ impl<'a> SatQuery<'a> {
                 query.solver.assert(clause);
             }
         }
-        Ok(query)
+        Ok(Some(query))
     }
 
     fn source(&self, index: SourceIndex) -> Option<&Tree> {
@@ -593,6 +652,9 @@ impl<'a> SatQuery<'a> {
         }
         let args = self.rule_operands(i, &instantiate, &major, &edges, &inputs);
         for (rule, tag) in &slot.rules {
+            if !self.enabled_rules.contains(*rule) {
+                continue;
+            }
             let connective = match rule {
                 Assoc | Comm => None,
                 ImplicationIntroduction | ImplicationElimination => Some(Connective::Imp),
@@ -739,24 +801,46 @@ pub fn find_proof(
     limits: SearchLimits,
     timings: &Timings,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
-    find_proof_with_sizing(context, goal, interpreter, limits.into(), timings)
+    find_proof_with_rules(
+        context,
+        goal,
+        interpreter,
+        limits.into(),
+        ProofRuleSet::all(),
+        timings,
+    )
 }
 
-pub(crate) fn find_proof_with_sizing(
+/// Search with fixed or adaptive bounds using the selected inference rules.
+pub fn find_proof_with_rules(
     context: &ProofContext,
     goal: &Expr<()>,
     interpreter: &impl FormulaInterpreter,
     sizing: SearchSizing,
+    rules: ProofRuleSet,
     timings: &Timings,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
-    find_proof_with_assumptions(context, goal, interpreter, sizing, timings, None, 3)
+    find_proof_with_assumptions(
+        context,
+        goal,
+        interpreter,
+        sizing,
+        rules,
+        Default::default(),
+        timings,
+        None,
+        3,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn find_proof_with_assumptions(
     context: &ProofContext,
     goal: &Expr<()>,
     interpreter: &impl FormulaInterpreter,
     sizing: SearchSizing,
+    rules: ProofRuleSet,
+    axioms: SmtAxiomSet,
     timings: &Timings,
     selected_assumptions: Option<&BTreeSet<AssumptionId>>,
     adaptive_slots: usize,
@@ -768,6 +852,8 @@ pub(crate) fn find_proof_with_assumptions(
         sizing,
         timings,
         SolverOptions {
+            rules,
+            axioms,
             adaptive_slots,
             ..SolverOptions::production()
         },
@@ -786,40 +872,106 @@ pub(super) fn find_proof_with_options(
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
     let _total = timings.scope("total_ms");
     let sizing = sizing.into();
-    let query = {
-        let _build = timings.scope("query_ms");
-        SatQuery::build_with_options(
-            context,
-            goal,
-            interpreter,
-            sizing,
-            options,
-            selected_assumptions,
-        )?
-    };
-    if !matches!(sizing, SearchSizing::Fixed(_)) {
-        check_adaptive(&query, timings)?;
-    } else {
-        let status = timings.check(&query.solver, "z3_sat_ms");
-        check_status(status, query.solver.get_reason_unknown(), query.limits)?;
+    let rules_allow_assoc = options.rules.contains(Assoc);
+    let direct = !options.axioms.is_empty()
+        && options.rules.contains(UniversalElimination)
+        && !matches!(sizing, SearchSizing::Fixed(_));
+    let mut solve_spent = std::time::Duration::ZERO;
+    for direct_axioms in [true, false].into_iter().filter(|d| !*d || direct) {
+        let mut options = options;
+        if direct_axioms {
+            options.direct_axioms = true;
+            options.rules = ProofRuleSet::none();
+            options.rules.insert(UniversalElimination);
+            if rules_allow_assoc {
+                options.rules.insert(Assoc);
+            }
+        }
+        let started = std::time::Instant::now();
+        let query = {
+            let _build = timings.scope("query_ms");
+            SatQuery::build_query(
+                context,
+                goal,
+                interpreter,
+                sizing,
+                options,
+                selected_assumptions,
+            )?
+        };
+        let Some(query) = query else {
+            continue;
+        };
+        let build = started.elapsed();
+        let solving = std::time::Instant::now();
+        let result = {
+            let _solve = timings.scope("z3_sat_ms");
+            if direct_axioms {
+                query.try_axiom_chains()
+            } else if matches!(sizing, SearchSizing::Fixed(_)) {
+                check_status(
+                    query.solver.check(),
+                    query.solver.get_reason_unknown(),
+                    query.limits,
+                )
+                .map(|()| true)
+            } else {
+                check_adaptive(&query, solve_spent).map(|()| true)
+            }
+        };
+        let solve = solving.elapsed();
+        solve_spent += solve;
+        let result = result.and_then(|found| {
+            if !found {
+                return Ok(None);
+            }
+            let _decode = timings.scope("decode_ms");
+            let model = query
+                .solver
+                .get_model()
+                .ok_or_else(|| invalid("missing SAT model"))?;
+            query.decode(&model).map(Some)
+        });
+        if timings.enabled() {
+            timings.record_smt_query(crate::timing::SmtQueryMeasurement {
+                direct_axioms,
+                limits: query.limits,
+                axiom_leaves: query
+                    .inputs
+                    .iter()
+                    .filter(|i| matches!(i.origin, InputOrigin::Axiom(_)))
+                    .count(),
+                build,
+                solve,
+                outcome: match &result {
+                    Ok(Some(_)) => "replayed".into(),
+                    Ok(None) => "no direct proof found".into(),
+                    Err(e) => e.to_string(),
+                },
+            });
+        }
+        if direct_axioms
+            && matches!(
+                result,
+                Err(SearchError::Timeout { .. } | SearchError::Unknown { .. })
+            )
+        {
+            continue;
+        }
+        if let Some(proof) = result? {
+            return Ok((query.checked, proof));
+        }
     }
-    let _decode = timings.scope("decode_ms");
-    let model = query
-        .solver
-        .get_model()
-        .ok_or_else(|| invalid("missing SAT model"))?;
-    let result = query.decode(&model)?;
-    Ok((query.checked, result))
+    unreachable!("the full search returns a proof or an error")
 }
 
-fn check_adaptive(query: &SatQuery<'_>, timings: &Timings) -> Result<(), SearchError> {
+fn check_adaptive(query: &SatQuery<'_>, spent: std::time::Duration) -> Result<(), SearchError> {
     // Active slots are a prefix. Prefer a shorter proof so extra capacity does
     // not introduce speculative intermediate formulas when a direct proof fits.
     let timeout = std::time::Duration::from_millis(u64::from(query.limits.timeout_ms.unwrap()));
     let started = std::time::Instant::now();
-    let _solve = timings.scope("z3_sat_ms");
     for allowed in 0..=query.slots.len() {
-        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+        let Some(remaining) = timeout.checked_sub(spent + started.elapsed()) else {
             return Err(SearchError::Timeout {
                 reason: "adaptive search exhausted its solver budget".into(),
             });
@@ -842,6 +994,79 @@ fn check_adaptive(query: &SatQuery<'_>, timings: &Timings) -> Result<(), SearchE
 type Evidence = (ProofInput, BTreeSet<usize>);
 
 impl SatQuery<'_> {
+    fn try_axiom_chains(&self) -> Result<bool, SearchError> {
+        let budget =
+            std::time::Duration::from_millis(u64::from(self.limits.timeout_ms.unwrap()) / 2);
+        let started = std::time::Instant::now();
+        let mut candidates = BTreeMap::<usize, Vec<usize>>::new();
+        for (i, input) in self.inputs.iter().enumerate() {
+            if let InputOrigin::Axiom(instance) = &input.origin
+                && instance.depth() <= self.slots.len()
+            {
+                candidates.entry(instance.depth()).or_default().push(i);
+            }
+        }
+        let mut result = Ok(false);
+        for (depth, leaves) in candidates {
+            for assoc in [false, true] {
+                let end = depth + usize::from(assoc);
+                if end > self.slots.len() || (assoc && !self.enabled_rules.contains(Assoc)) {
+                    continue;
+                }
+
+                let mut params = Params::new();
+                let Some(remaining) = budget.checked_sub(started.elapsed()) else {
+                    return Err(SearchError::Timeout {
+                        reason: "direct axiom search exhausted its solver budget".into(),
+                    });
+                };
+                params.set_u32("timeout", remaining.as_millis().clamp(1, 3500) as u32);
+                self.solver.set_params(&params);
+                self.solver.push();
+                for i in 0..end {
+                    self.solver.assert(self.rule(
+                        i,
+                        if assoc && i == 0 {
+                            Assoc
+                        } else {
+                            UniversalElimination
+                        },
+                    ));
+                    let picks = self.routing.picks(Some((i, 0)));
+                    if i + 1 < end {
+                        self.solver.assert(&picks[&SourceIndex::Slot(i + 1)]);
+                    } else {
+                        self.solver.assert(Bool::or(
+                            &leaves
+                                .iter()
+                                .map(|&j| picks[&SourceIndex::Leaf(j)].clone())
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
+                }
+                self.solver
+                    .assert(&self.routing.picks(None)[&SourceIndex::Slot(0)]);
+                if let Some(next) = self.slots.get(end) {
+                    self.solver.assert(next.active.not());
+                }
+                match self.solver.check() {
+                    SatResult::Sat => return Ok(true),
+                    SatResult::Unsat => (),
+                    SatResult::Unknown => {
+                        result = check_status(
+                            SatResult::Unknown,
+                            self.solver.get_reason_unknown(),
+                            self.limits,
+                        )
+                        .map(|()| false)
+                    }
+                }
+                self.solver.pop(1);
+            }
+        }
+        result
+    }
+
     fn replay(
         &self,
         rule: ProofRule,
@@ -1020,9 +1245,11 @@ impl SatQuery<'_> {
         };
 
         let mut judgment_variables = BTreeSet::new();
-        let evidence = |position: Position,
-                        derived: &[Option<Evidence>],
-                        ids: &mut BTreeMap<usize, AssumptionId>|
+        let mut shape_sources = BTreeSet::new();
+        let mut axiom_variables = BTreeSet::new();
+        let mut evidence = |position: Position,
+                            derived: &[Option<Evidence>],
+                            ids: &mut BTreeMap<usize, AssumptionId>|
          -> Result<Evidence, SearchError> {
             match self.routing.selected(model, position)? {
                 SourceIndex::Slot(i) => derived[i]
@@ -1036,7 +1263,7 @@ impl SatQuery<'_> {
                         .ok_or_else(|| invalid("ineligible source"))?
                         .read(model, &self.syntax, &self.codec)?;
                     let meaning = self.codec.surface(&value)?;
-                    let input = if let Some(premise) = &leaf.premise {
+                    let input = if let InputOrigin::Context(premise) = &leaf.origin {
                         let input = super::super::proof::view_input(self.context, premise);
                         let original = if let Some(source) = &leaf.symmetry_source {
                             if self.codec.reversed_equality(source)?.as_ref() != Some(&value) {
@@ -1065,6 +1292,26 @@ impl SatQuery<'_> {
                         } else {
                             input
                         }
+                    } else if let InputOrigin::Axiom(instance) = &leaf.origin {
+                        let formula = instance.replay(self.context, &meaning)?;
+                        axiom_variables.extend(formula.free_variables().iter().cloned());
+                        shape_sources.extend(instance.shape_sources.iter().copied());
+                        for id in &instance.shape_sources {
+                            axiom_variables.extend(
+                                self.context
+                                    .derivation(*id)
+                                    .expect("visible shape source")
+                                    .required_variables
+                                    .iter()
+                                    .cloned(),
+                            );
+                        }
+                        ProofInput::local(
+                            meaning,
+                            NaturalDeductionProof::Axiom {
+                                name: instance.name(),
+                            },
+                        )
                     } else {
                         check_formula(&meaning)?;
                         let a = *leaf.dependencies.first().unwrap();
@@ -1256,14 +1503,17 @@ impl SatQuery<'_> {
                 "root conclusion or dependencies disagree with replay",
             ));
         }
-        Ok(finish_derivation(
+        judgment_variables.extend(axiom_variables);
+        let mut derivation = finish_derivation(
             self.context,
             &self.checked,
             input,
             &self.ambient,
             &deps,
             judgment_variables,
-        ))
+        );
+        derivation.side_condition_premises.extend(shape_sources);
+        Ok(derivation)
     }
 }
 

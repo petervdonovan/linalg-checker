@@ -95,7 +95,16 @@ fn assoc_under_a_binder_replays_and_keeps_the_premise_dependency() {
     let c = context(&[fact]);
     let mut limits = quantified_limits(1, 3);
     limits.max_premises = 1;
-    let search = |limits| find_proof(&c, &goal, &SurfaceInterpreter, limits, &Timings::default());
+    let search = |limits| {
+        find_proof_with_rules(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            SearchSizing::Fixed(limits),
+            ProofRuleSet::rewriting(),
+            &Timings::default(),
+        )
+    };
     let (_, d) = search(limits).unwrap();
     assert!(matches!(
         d.proof.inference(),

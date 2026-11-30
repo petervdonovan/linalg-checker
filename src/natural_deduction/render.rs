@@ -11,6 +11,7 @@ fn bullets(expressions: &[Expr<()>]) -> String {
 impl NaturalDeductionProof {
     fn rule_label(&self) -> &'static str {
         match self {
+            Self::Axiom { .. } => "axiom",
             Self::Comm { .. } => "\\mathrm{comm}",
             Self::Assoc { .. } => "\\mathrm{assoc}",
             Self::Subst { .. } => "\\mathrm{subst}",
@@ -115,6 +116,9 @@ impl NaturalDeductionProof {
             }
         };
         match self {
+            Self::Axiom { name } => {
+                return format!(r"{}\;(\text{{{name}}})", conclusion.as_latex());
+            }
             Self::Assumption { assumption } => return leaf(conclusion, Some(*assumption)),
             Self::External | Self::ScopedGoal { .. } => return conclusion.as_latex().to_string(),
             _ => (),

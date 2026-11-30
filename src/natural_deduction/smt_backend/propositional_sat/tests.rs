@@ -191,7 +191,7 @@ fn focused_adaptive_bounds_exclude_omitted_fact_and_reflexivity_has_one_source()
         first
             .inputs
             .iter()
-            .filter(|input| input.premise.is_some())
+            .filter(|input| matches!(input.origin, InputOrigin::Context(_)))
             .count(),
         1
     );
@@ -283,11 +283,12 @@ fn adaptive_search_can_use_three_premises_in_one_rule() {
     let premises = vec![atom("p"), atom("q"), atom("r")];
     let context = context(&premises);
     let goal = and(premises);
-    let (_, derivation) = find_proof_with_sizing(
+    let (_, derivation) = find_proof_with_rules(
         &context,
         &goal,
         &SurfaceInterpreter,
         SearchSizing::Adaptive("0".parse().unwrap()),
+        ProofRuleSet::all(),
         &Timings::default(),
     )
     .unwrap();
@@ -608,7 +609,7 @@ fn pinned_cases_preserve_major_and_other_branches() {
                 .inputs
                 .iter()
                 .position(|s| {
-                    s.premise.as_ref().is_some_and(|p| p.expression == *formula)
+                    matches!(&s.origin, InputOrigin::Context(p) if p.expression == *formula)
                         && s.dependencies.contains(&0) == needs_p
                 })
                 .unwrap()

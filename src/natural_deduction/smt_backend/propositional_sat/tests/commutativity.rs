@@ -98,13 +98,15 @@ fn comm_under_a_binder_replays_with_one_premise_and_its_dependency() {
     let c = context(&[source]);
     let limits = bounds(1, 2, 2, 1);
     let search = |limits| {
-        let query = SatQuery::build(&c, &goal, &SurfaceInterpreter, limits).unwrap();
-        query.solver.assert(query.rule(0, Comm));
-        match query.solver.check() {
-            SatResult::Sat => Some(query.decode(&query.solver.get_model().unwrap()).unwrap()),
-            SatResult::Unsat => None,
-            result => panic!("unexpected solver result {result:?}"),
-        }
+        find_proof_with_rules(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            SearchSizing::Fixed(limits),
+            ProofRuleSet::rewriting(),
+            &Timings::default(),
+        )
+        .map(|(_, proof)| proof)
     };
     let proof = search(limits).unwrap();
     assert!(matches!(
@@ -112,20 +114,20 @@ fn comm_under_a_binder_replays_with_one_premise_and_its_dependency() {
         NaturalDeductionProof::Comm { .. }
     ));
     assert_eq!(proof.assumptions.len(), 1);
-    assert!(
+    assert!(matches!(
         search(SearchLimits {
             max_root_dependencies: Some(0),
             ..limits
-        })
-        .is_none()
-    );
-    assert!(
+        }),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
+    assert!(matches!(
         search(SearchLimits {
             max_premises: 0,
             ..limits
-        })
-        .is_none()
-    );
+        }),
+        Err(SearchError::NoProofWithinBounds(_))
+    ));
 }
 
 #[test]

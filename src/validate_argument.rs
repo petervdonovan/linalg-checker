@@ -31,7 +31,9 @@ use crate::{
 pub use markdown::ArgumentParseDiagnostic;
 
 use crate::deep_clone::deep_clone;
-use crate::natural_deduction::smt_backend::{SearchLimits, SearchSizing};
+use crate::natural_deduction::smt_backend::{
+    ProofRuleSet, SearchLimits, SearchSizing, SmtAxiomSet,
+};
 
 const POSITIVE: VisitContext = VisitContext {
     logical_polarity: true,
@@ -261,11 +263,16 @@ pub struct ValidationOptions {
     pub qf_ra: bool,
     pub natural_deduction: bool,
     pub natural_deduction_smt: Option<SearchSizing>,
+    /// Inferences available to each SMT search stage.
+    pub smt_rules: ProofRuleSet,
+    pub smt_axioms: SmtAxiomSet,
 }
 
 impl From<ValidationConfig> for ValidationOptions {
     fn from(config: ValidationConfig) -> Self {
         Self {
+            smt_rules: ProofRuleSet::all(),
+            smt_axioms: SmtAxiomSet::default(),
             qf_ra: config.qf_ra,
             natural_deduction: config.natural_deduction,
             natural_deduction_smt: config.natural_deduction_smt.map(SearchSizing::Fixed),

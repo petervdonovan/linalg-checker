@@ -212,6 +212,8 @@ fn attempt(
         search_context,
         conclusion,
         sizing,
+        run.config.smt_rules,
+        run.config.smt_axioms,
         &run.timings,
         selected_assumptions,
         rule_slots,
@@ -234,10 +236,13 @@ fn attempt(
     (result, validation)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search(
     context: &nd::ProofContext,
     conclusion: &nd::CheckedFormula,
     sizing: SearchSizing,
+    rules: ProofRuleSet,
+    axioms: SmtAxiomSet,
     timings: &Timings,
     selected_assumptions: Option<&BTreeSet<nd::AssumptionId>>,
     rule_slots: usize,
@@ -249,10 +254,15 @@ fn search(
         conclusion.written(),
         &CheckedConclusion(conclusion),
         sizing,
+        rules,
+        axioms,
         &search_timings,
         selected_assumptions,
         rule_slots,
     );
+    for query in search_timings.smt_queries() {
+        timings.record_smt_query(query);
+    }
     for (name, time) in search_timings.times() {
         let name = if name == "total_ms" {
             "smt_proof_ms"

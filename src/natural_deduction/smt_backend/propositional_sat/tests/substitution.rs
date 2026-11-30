@@ -17,7 +17,8 @@ fn step(c: &ProofContext, goal: &Expr<()>, cap: usize) -> Option<Derivation> {
         .iter()
         .enumerate()
         .filter_map(|(index, input)| {
-            (input.premise.is_some() && input.symmetry_source.is_none()).then_some(index)
+            (matches!(input.origin, InputOrigin::Context(_)) && input.symmetry_source.is_none())
+                .then_some(index)
         });
     for (p, leaf) in original.enumerate() {
         query

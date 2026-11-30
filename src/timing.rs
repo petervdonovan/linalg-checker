@@ -17,9 +17,21 @@ fn clock() -> &'static Clock {
     CLOCK.get_or_init(Clock::new)
 }
 
+/// One SAT encoding/solve attempt, collected only when timing is enabled.
+#[derive(Clone, Debug)]
+pub struct SmtQueryMeasurement {
+    pub direct_axioms: bool,
+    pub limits: crate::natural_deduction::smt_backend::SearchLimits,
+    pub axiom_leaves: usize,
+    pub build: Duration,
+    pub solve: Duration,
+    pub outcome: String,
+}
+
 #[derive(Debug, Default)]
 struct Measurements {
     enabled: bool,
+    smt_queries: Vec<SmtQueryMeasurement>,
     times: BTreeMap<&'static str, Duration>,
     vectors: BTreeMap<&'static str, Vec<Duration>>,
     environment_children: Vec<Duration>,
@@ -89,6 +101,14 @@ impl Timings {
     }
     pub fn times(&self) -> BTreeMap<&'static str, Duration> {
         self.measurements.borrow().times.clone()
+    }
+    pub fn smt_queries(&self) -> Vec<SmtQueryMeasurement> {
+        self.measurements.borrow().smt_queries.clone()
+    }
+    pub(crate) fn record_smt_query(&self, query: SmtQueryMeasurement) {
+        if self.enabled() {
+            self.measurements.borrow_mut().smt_queries.push(query);
+        }
     }
     pub fn vectors(&self) -> BTreeMap<&'static str, Vec<Duration>> {
         self.measurements.borrow().vectors.clone()

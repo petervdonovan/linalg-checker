@@ -45,7 +45,16 @@ impl SatQuery<'_> {
         let arity = self.limits.max_finop_arity;
         let cap = major.capacity();
         let slot = &self.slots[i];
-        if inputs.len() < 2 {
+        if inputs.len() < 2
+            || ![
+                UniversalElimination,
+                ExistentialIntroduction,
+                UniversalIntroduction,
+                ExistentialElimination,
+            ]
+            .into_iter()
+            .any(|rule| self.enabled_rules.contains(rule))
+        {
             return (0..arity.max(2))
                 .map(|p| major.operand(p, layout))
                 .collect();

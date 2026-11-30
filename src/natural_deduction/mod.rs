@@ -59,6 +59,9 @@ pub struct DisjunctionCase {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NaturalDeductionProof {
+    Axiom {
+        name: &'static str,
+    },
     EqualityReflexivity,
     EqualitySymmetry {
         premise: ProofInput,

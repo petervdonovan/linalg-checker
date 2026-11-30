@@ -99,6 +99,11 @@ fn adaptive_smt_search_accepts_zero_headroom() {
     let output = dir.path("report.md");
     for (options, cap) in [
         (&["--natural-deduction-smt"][..], 2),
+        (&["--natural-deduction-smt-rewrite"][..], 2),
+        (
+            &["--natural-deduction-smt-rewrite", "--smt-headroom", "0"][..],
+            1,
+        ),
         (&["--natural-deduction-smt", "--smt-headroom", "0"][..], 1),
     ] {
         let run = validate(&input, &output, options);
@@ -191,6 +196,12 @@ fn validation_options_reject_conflicts_and_parse_errors_preserve_outputs() {
             .unwrap();
         assert!(status(&run, 2).contains("--parse-only"));
     }
+    for flags in [
+        ["--natural-deduction-smt", "--natural-deduction-smt-rewrite"],
+        ["--natural-deduction-smt-rewrite", "--natural-deduction-smt"],
+    ] {
+        assert!(status(&validate(&input, &output, &flags), 2).contains("mutually exclusive"));
+    }
     let alias = dir.path("./report.md");
     let run = validate(&input, &output, &["--timings", alias.to_str().unwrap()]);
     assert!(status(&run, 2).contains("different paths"));
@@ -266,6 +277,17 @@ fn backend_flags_select_exactly_the_requested_backends() {
     let combined = fs::read_to_string(&output).unwrap();
     assert!(combined.contains("counterexample found"));
     assert!(combined.contains("verified by implication elimination"));
+    status(
+        &validate(&input, &output, &["--natural-deduction-smt-rewrite"]),
+        0,
+    );
+    let restricted = fs::read_to_string(&output).unwrap();
+    let chain = restricted.split_once("# Chained implications").unwrap().1;
+    assert!(chain.contains("No proof within 3 slots"), "{chain}");
+    assert!(
+        !chain.contains("verified by implication elimination"),
+        "{chain}"
+    );
 }
 
 #[test]
@@ -343,7 +365,12 @@ fn command_line_and_io_failures_have_distinct_statuses() {
         status(&cli().arg(&input).output().unwrap(), 2).contains("validation requires --output")
     );
     assert!(status(&validate(&input, &output, &["--parse-only"]), 2).contains("--parse-only"));
-    for option in ["--qf-ra", "--natural-deduction", "--natural-deduction-smt"] {
+    for option in [
+        "--qf-ra",
+        "--natural-deduction",
+        "--natural-deduction-smt",
+        "--natural-deduction-smt-rewrite",
+    ] {
         let run = cli()
             .arg(&input)
             .args(["--parse-only", option])
@@ -366,4 +393,115 @@ fn command_line_and_io_failures_have_distinct_statuses() {
         status(&validate(&input, &dir.path("missing/report.md"), &[]), 1)
             .contains("could not write output")
     );
+}
+
+#[test]
+fn opt_in_axioms_replay_through_the_validator() {
+    let dir = Workspace::new();
+    let output = dir.path("proof.md");
+    for (source, family, law, eliminations) in [
+        (
+            include_str!("../examples/smt_axioms/transpose-involution.md"),
+            "transpose",
+            "transpose involution",
+            1,
+        ),
+        (
+            include_str!("../examples/smt_axioms/transpose-product.md"),
+            "transpose",
+            "transpose product",
+            2,
+        ),
+        (
+            include_str!("../examples/smt_axioms/transpose-vector.md"),
+            "transpose",
+            "transpose product",
+            2,
+        ),
+        (
+            include_str!("../examples/smt_axioms/left-identity.md"),
+            "algebra",
+            "left identity",
+            1,
+        ),
+        (
+            include_str!("../examples/smt_axioms/norm-compound.md"),
+            "inner-product",
+            "self product nonnegative",
+            1,
+        ),
+    ] {
+        let run = validate(
+            &dir.input(source),
+            &output,
+            &["--natural-deduction-smt", "--smt-axioms", family],
+        );
+        status(&run, 0);
+        let report = fs::read_to_string(&output).unwrap();
+        assert!(
+            report.contains("✅ verified") && report.contains(law),
+            "{report}"
+        );
+        assert_eq!(
+            report.matches(r"(\forall E)").count(),
+            eliminations,
+            "{report}"
+        );
+        assert!(!report.contains("Supporting facts:"));
+        if family == "inner-product" {
+            assert!(report.contains(r"Q x \in") && report.contains(r"\mathrm{assoc}"));
+        }
+    }
+}
+
+#[test]
+fn axiom_flags_require_full_smt_and_known_families() {
+    let dir = Workspace::new();
+    let input = dir.input("# Axiom options\n\nWTS $1=1$\n");
+    for options in [
+        vec!["--smt-axioms", "all"],
+        vec![
+            "--natural-deduction-smt-rewrite",
+            "--smt-axioms",
+            "transpose",
+        ],
+        vec!["--natural-deduction-smt", "--smt-axioms", "unknown"],
+    ] {
+        assert!(
+            !validate(&input, &dir.path("proof.md"), &options)
+                .status
+                .success()
+        );
+    }
+    status(
+        &validate(
+            &input,
+            &dir.path("proof.md"),
+            &[
+                "--natural-deduction-smt",
+                "--smt-axioms",
+                "transpose",
+                "--smt-axioms",
+                "subspaces",
+            ],
+        ),
+        0,
+    );
+}
+
+#[test]
+fn concrete_transpose_control_replays_with_library_off() {
+    let dir = Workspace::new();
+    let output = dir.path("control.md");
+    status(
+        &validate(
+            &dir.input(include_str!("../examples/smt_axioms/transpose-concrete.md")),
+            &output,
+            &["--natural-deduction-smt"],
+        ),
+        0,
+    );
+    let report = fs::read_to_string(output).unwrap();
+    assert!(report.contains("✅ verified") && report.contains(r"\mathrm{subst}"));
+    assert!(!report.contains("transpose product"));
 }
