@@ -138,7 +138,7 @@ fn run_suite(case: &str, timeout_ms: u32, output: impl io::Write) -> Result<(), 
         "validator_outcome",
     ])?;
     let modes: &[&str] = if case == "positive" {
-        &["family"]
+        &["auto"]
     } else {
         &["off", "given", "family", "all", "fixed-family"]
     };
@@ -157,6 +157,9 @@ fn run_suite(case: &str, timeout_ms: u32, output: impl io::Write) -> Result<(), 
             };
             let mut arguments = Arguments::try_parse_str(&source).map_err(|e| format!("{e:?}"))?;
             let mut axioms = SmtAxiomSet::default();
+            if mode != "auto" {
+                axioms = axioms.explicit_only();
+            }
             if mode == "all" {
                 axioms.insert("all")?;
             } else if mode.contains("family") {
@@ -219,6 +222,8 @@ fn run_suite(case: &str, timeout_ms: u32, output: impl io::Write) -> Result<(), 
                     mode,
                     if query.direct_axioms {
                         "direct"
+                    } else if query.context_rewrite {
+                        "context rewrite"
                     } else {
                         "full search"
                     },

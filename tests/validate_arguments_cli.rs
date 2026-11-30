@@ -396,46 +396,37 @@ fn command_line_and_io_failures_have_distinct_statuses() {
 }
 
 #[test]
-fn opt_in_axioms_replay_through_the_validator() {
+fn automatic_axioms_replay_through_the_validator() {
     let dir = Workspace::new();
     let output = dir.path("proof.md");
-    for (source, family, law, eliminations) in [
+    for (source, law, eliminations) in [
         (
             include_str!("../examples/smt_axioms/transpose-involution.md"),
-            "transpose",
             "transpose involution",
             1,
         ),
         (
             include_str!("../examples/smt_axioms/transpose-product.md"),
-            "transpose",
             "transpose product",
             2,
         ),
         (
             include_str!("../examples/smt_axioms/transpose-vector.md"),
-            "transpose",
             "transpose product",
             2,
         ),
         (
             include_str!("../examples/smt_axioms/left-identity.md"),
-            "algebra",
             "left identity",
             1,
         ),
         (
             include_str!("../examples/smt_axioms/norm-compound.md"),
-            "inner-product",
             "self product nonnegative",
             1,
         ),
     ] {
-        let run = validate(
-            &dir.input(source),
-            &output,
-            &["--natural-deduction-smt", "--smt-axioms", family],
-        );
+        let run = validate(&dir.input(source), &output, &["--natural-deduction-smt"]);
         status(&run, 0);
         let report = fs::read_to_string(&output).unwrap();
         assert!(
@@ -448,7 +439,7 @@ fn opt_in_axioms_replay_through_the_validator() {
             "{report}"
         );
         assert!(!report.contains("Supporting facts:"));
-        if family == "inner-product" {
+        if law == "self product nonnegative" {
             assert!(report.contains(r"Q x \in") && report.contains(r"\mathrm{assoc}"));
         }
     }
@@ -497,7 +488,7 @@ fn concrete_transpose_control_replays_with_library_off() {
         &validate(
             &dir.input(include_str!("../examples/smt_axioms/transpose-concrete.md")),
             &output,
-            &["--natural-deduction-smt"],
+            &["--natural-deduction-smt", "--no-auto-smt-axioms"],
         ),
         0,
     );

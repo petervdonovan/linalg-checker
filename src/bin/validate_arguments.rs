@@ -28,6 +28,7 @@ Options:
   --natural-deduction-smt  Enable bounded SMT natural deduction proof search
   --natural-deduction-smt-rewrite
                            Enable SMT search with subst, rfl, assoc, and comm
+  --no-auto-smt-axioms     Select only explicitly requested families
   --smt-axioms FAMILY       Add transpose, inner-product, algebra, subspaces, or all (repeatable)
   --smt-headroom FRACTION  Add this fraction to adaptive SMT bounds (default: 0.2)
   --max-dimension N        Set the maximum dimension (default: 2)
@@ -35,6 +36,7 @@ Options:
 
 With no backend flags, QF_RA and local natural deduction are enabled.
 If any backend flags are present, only the named backends are enabled.
+Full SMT selects axiom families from operators in the goal and visible premises.
 SMT proof search tries 2 and 3 rule slots with focused premises, then 3 with the
 full context if it differs. Each stage has a 30-second solver timeout. Formula
 slots, type slots, and finite-operator arity grow with the inputs to each stage.
@@ -135,6 +137,10 @@ fn parse_command() -> Result<Option<Command>, String> {
                     config.smt_rules = ProofRuleSet::rewriting();
                     continue;
                 }
+                Some("--no-auto-smt-axioms") => {
+                    config.smt_axioms = config.smt_axioms.explicit_only();
+                    continue;
+                }
                 Some("--smt-axioms") => {
                     let family = args.next().ok_or("--smt-axioms requires a family")?;
                     config
@@ -167,8 +173,8 @@ fn parse_command() -> Result<Option<Command>, String> {
 
     let input = input.ok_or("missing input path")?;
     let has_backend_flags = config.qf_ra || config.natural_deduction || smt || rewrite;
-    if !config.smt_axioms.is_empty() && !smt {
-        return Err("--smt-axioms requires --natural-deduction-smt".into());
+    if config.smt_axioms != Default::default() && !smt {
+        return Err("axiom selection requires --natural-deduction-smt".into());
     }
     let validation = if parse_only {
         if output.is_some()

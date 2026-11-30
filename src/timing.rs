@@ -21,6 +21,7 @@ fn clock() -> &'static Clock {
 #[derive(Clone, Debug)]
 pub struct SmtQueryMeasurement {
     pub direct_axioms: bool,
+    pub context_rewrite: bool,
     pub limits: crate::natural_deduction::smt_backend::SearchLimits,
     pub axiom_leaves: usize,
     pub build: Duration,

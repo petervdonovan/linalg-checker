@@ -27,14 +27,25 @@ rounded up. Proof inputs are sized to support the
 rules at that arity. With either SMT mode, use `--smt-headroom 0`
 for no extra capacity or pass another nonnegative decimal fraction.
 
-With full SMT natural deduction, enable axiom families with a repeatable
-`--smt-axioms FAMILY` option. The families are `transpose`, `inner-product`,
-`algebra`, and `subspaces`. Use `all` to select all four. The default is empty.
+Full SMT natural deduction selects axiom families from the checked goal and
+visible premises at each search stage. Selections accumulate across operators.
+
+| Input | Family |
+| --- | --- |
+| Transpose | `transpose` |
+| Euclidean norm, inner product, or a transposed column vector multiplied by a column vector | `inner-product` |
+| Real or matrix addition, negation, or multiplication; a zero matrix or identity; real ≥ or ≠ | `algebra` |
+| Null space or range | `subspaces` |
+
+Arithmetic inside type dimensions does not trigger algebra. Use the repeatable
+`--smt-axioms FAMILY` option to add families, or `--smt-axioms all` for all four.
+Use `--no-auto-smt-axioms` for explicit selection or a library-off control.
+The rewrite-only SMT preset keeps automatic selection disabled.
 Proof trees show each library law by name and the typed instantiations used.
 Run a rectangular transpose proof and compare the benchmark configurations with
 
 ```sh
-cargo run --bin validate_arguments -- examples/smt_axioms/transpose-product.md --output /tmp/product.md --natural-deduction-smt --smt-axioms transpose
+cargo run --bin validate_arguments -- examples/smt_axioms/transpose-product.md --output /tmp/product.md --natural-deduction-smt
 cargo run --release --example benchmark_smt_axioms -- positive 15000 > /tmp/axioms.csv
 ```
 

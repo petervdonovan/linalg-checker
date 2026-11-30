@@ -179,20 +179,23 @@ impl<'a> SatQuery<'a> {
         options: SolverOptions,
         selected_assumptions: Option<&BTreeSet<AssumptionId>>,
     ) -> Result<Self, SearchError> {
-        Ok(Self::build_query(
-            context,
-            goal,
-            interpreter,
-            sizing,
-            options,
-            selected_assumptions,
-        )?
-        .expect("unrestricted test query"))
+        let checked = interpreter
+            .check(context, goal)
+            .map_err(SearchError::InvalidConclusion)?;
+        let options = SolverOptions {
+            axioms: options
+                .axioms
+                .resolve(context, &checked, selected_assumptions, options.rules),
+            ..options
+        };
+        Ok(
+            Self::build_query(context, &checked, sizing, options, selected_assumptions)?
+                .expect("unrestricted test query"),
+        )
     }
     fn build_query(
         context: &'a ProofContext,
-        goal: &Expr<()>,
-        interpreter: &impl FormulaInterpreter,
+        checked: &CheckedFormula,
         sizing: impl Into<SearchSizing>,
         options: SolverOptions,
         selected_assumptions: Option<&BTreeSet<AssumptionId>>,
@@ -215,9 +218,6 @@ impl<'a> SatQuery<'a> {
         if timeout == Some(0) {
             return Err(SearchError::InvalidOptions("timeout must be positive"));
         }
-        let checked = interpreter
-            .check(context, goal)
-            .map_err(SearchError::InvalidConclusion)?;
         let namespace = Bool::fresh_const("sat_syntax").to_string();
         // Adaptive SAT trees enforce their finite-operator width through Syntax.
         // The codec can therefore encode concrete inputs once, before sizing.
@@ -266,9 +266,11 @@ impl<'a> SatQuery<'a> {
             .enumerate()
             .map(|(i, id)| (id, i))
             .collect();
-        let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
-        for instance in axioms::instances(axioms, context, &checked, &seeds, &codec)? {
-            if direct_axioms && (instance.depth() > adaptive_slots || !instance.resembles(goal)?) {
+        let seeds = quantifier::judgment_seeds(context, checked, &mut codec, &indices)?;
+        for instance in axioms::instances(axioms, context, checked, &seeds, &codec)? {
+            if direct_axioms
+                && (instance.depth() > adaptive_slots || !instance.resembles(checked.written())?)
+            {
                 continue;
             }
             let formula = instance.check(context)?;
@@ -475,7 +477,7 @@ impl<'a> SatQuery<'a> {
             enabled_rules,
             shortcuts,
             context,
-            checked,
+            checked: checked.clone(),
             limits,
             solver,
             codec,
@@ -872,32 +874,84 @@ pub(super) fn find_proof_with_options(
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
     let _total = timings.scope("total_ms");
     let sizing = sizing.into();
+    let checked = interpreter
+        .check(context, goal)
+        .map_err(SearchError::InvalidConclusion)?;
+    let manual_families = options.axioms.explicit_only();
+    let options = SolverOptions {
+        axioms: options
+            .axioms
+            .resolve(context, &checked, selected_assumptions, options.rules),
+        ..options
+    };
     let rules_allow_assoc = options.rules.contains(Assoc);
     let direct = !options.axioms.is_empty()
         && options.rules.contains(UniversalElimination)
         && !matches!(sizing, SearchSizing::Fixed(_));
+    // A family may enlarge the adaptive formula bound substantially. Give an
+    // existing equality a short chance to rewrite the goal at its original size.
+    let equality = |formula: &CheckedFormula| {
+        matches!(&formula.analyzed().raw,
+        RawExpr::CmpChain(chain) if matches!(chain.assertions.as_slice(), [(crate::Cmp::Eq, _)]))
+    };
+    let rewrite = direct
+        && options.axioms != manual_families
+        && options.rules.contains(Subst)
+        && equality(&checked)
+        && context.facts().iter().any(|fact| equality(fact.formula()));
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Pass {
+        Direct,
+        Rewrite,
+        Full,
+    }
+    let passes = [
+        direct.then_some(Pass::Direct),
+        rewrite.then_some(Pass::Rewrite),
+        Some(Pass::Full),
+    ];
     let mut solve_spent = std::time::Duration::ZERO;
-    for direct_axioms in [true, false].into_iter().filter(|d| !*d || direct) {
+    for pass in passes.into_iter().flatten() {
         let mut options = options;
-        if direct_axioms {
-            options.direct_axioms = true;
-            options.rules = ProofRuleSet::none();
-            options.rules.insert(UniversalElimination);
-            if rules_allow_assoc {
-                options.rules.insert(Assoc);
+        let direct_axioms = pass == Pass::Direct;
+        let mut sizing = sizing;
+        match pass {
+            Pass::Direct => {
+                options.direct_axioms = true;
+                options.rules = ProofRuleSet::none();
+                options.rules.insert(UniversalElimination);
+                if rules_allow_assoc {
+                    options.rules.insert(Assoc);
+                }
             }
+            Pass::Rewrite => {
+                options.axioms = SmtAxiomSet::default().explicit_only();
+                let enabled = options.rules;
+                options.rules = ProofRuleSet::none();
+                for rule in [Subst, EqualityReflexivity, Assoc, Comm] {
+                    if enabled.contains(rule) {
+                        options.rules.insert(rule);
+                    }
+                }
+                let (headroom, timeout) = match sizing {
+                    SearchSizing::Adaptive(headroom) => (headroom, ADAPTIVE_TIMEOUT_MS),
+                    SearchSizing::AdaptiveWithTimeout {
+                        headroom,
+                        timeout_ms,
+                    } => (headroom, timeout_ms),
+                    SearchSizing::Fixed(_) => unreachable!("adaptive rewrite attempt"),
+                };
+                sizing = SearchSizing::AdaptiveWithTimeout {
+                    headroom,
+                    timeout_ms: (timeout / 4).max(1),
+                };
+            }
+            Pass::Full => (),
         }
         let started = std::time::Instant::now();
         let query = {
             let _build = timings.scope("query_ms");
-            SatQuery::build_query(
-                context,
-                goal,
-                interpreter,
-                sizing,
-                options,
-                selected_assumptions,
-            )?
+            SatQuery::build_query(context, &checked, sizing, options, selected_assumptions)?
         };
         let Some(query) = query else {
             continue;
@@ -916,7 +970,15 @@ pub(super) fn find_proof_with_options(
                 )
                 .map(|()| true)
             } else {
-                check_adaptive(&query, solve_spent).map(|()| true)
+                check_adaptive(
+                    &query,
+                    if pass == Pass::Full {
+                        solve_spent
+                    } else {
+                        std::time::Duration::ZERO
+                    },
+                )
+                .map(|()| true)
             }
         };
         let solve = solving.elapsed();
@@ -935,6 +997,7 @@ pub(super) fn find_proof_with_options(
         if timings.enabled() {
             timings.record_smt_query(crate::timing::SmtQueryMeasurement {
                 direct_axioms,
+                context_rewrite: pass == Pass::Rewrite,
                 limits: query.limits,
                 axiom_leaves: query
                     .inputs
@@ -950,10 +1013,12 @@ pub(super) fn find_proof_with_options(
                 },
             });
         }
-        if direct_axioms
+        if pass != Pass::Full
             && matches!(
                 result,
-                Err(SearchError::Timeout { .. } | SearchError::Unknown { .. })
+                Err(SearchError::Timeout { .. }
+                    | SearchError::Unknown { .. }
+                    | SearchError::NoProofWithinBounds(_))
             )
         {
             continue;

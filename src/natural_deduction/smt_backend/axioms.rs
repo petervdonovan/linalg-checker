@@ -2,14 +2,26 @@
 //! All value binders remain in the formula consumed by universal elimination.
 use super::*;
 use crate::{
-    Annotation, Binop,
-    type_resolver::TypedMetadata,
+    Annotation, Binop, Cmp, Monop,
+    type_resolver::{MaybeTyped, TypedMetadata},
     visit::{self, Visit},
     visit_mut::{self, VisitContext, VisitMut},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct SmtAxiomSet(u8);
+/// Full SMT search unions explicit families with those triggered by query operators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmtAxiomSet {
+    families: u8,
+    automatic: bool,
+}
+impl Default for SmtAxiomSet {
+    fn default() -> Self {
+        Self {
+            families: 0,
+            automatic: true,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
@@ -20,11 +32,17 @@ enum Family {
 }
 
 impl SmtAxiomSet {
+    /// Use only families explicitly added with `insert`.
+    pub fn explicit_only(mut self) -> Self {
+        self.automatic = false;
+        self
+    }
+    /// True if this selection disables all families for every input.
     pub fn is_empty(self) -> bool {
-        self.0 == 0
+        !self.automatic && self.families == 0
     }
     pub fn insert(&mut self, family: &str) -> Result<(), &'static str> {
-        self.0 |= match family {
+        self.families |= match family {
             "transpose" => 1 << Family::Transpose as u8,
             "inner-product" => 1 << Family::Inner as u8,
             "algebra" => 1 << Family::Algebra as u8,
@@ -33,6 +51,84 @@ impl SmtAxiomSet {
             _ => return Err("unknown SMT axiom family"),
         };
         Ok(())
+    }
+
+    pub(super) fn resolve(
+        self,
+        context: &ProofContext,
+        goal: &CheckedFormula,
+        selected: Option<&BTreeSet<AssumptionId>>,
+        rules: ProofRuleSet,
+    ) -> Self {
+        let mut result = self.explicit_only();
+        if self.automatic && rules.contains(ProofRule::UniversalElimination) {
+            result.visit_expr(goal.analyzed());
+            for fact in context.facts() {
+                result.visit_expr(fact.formula().analyzed());
+            }
+            for (id, assumption) in &context.assumptions {
+                if selected.is_none_or(|ids| ids.contains(id)) {
+                    result.visit_expr(assumption.formula.analyzed());
+                }
+            }
+        }
+        result
+    }
+}
+
+impl Visit<TypedMetadata> for SmtAxiomSet {
+    // Arithmetic in binder dimensions is type syntax, not an algebraic premise.
+    fn visit_type_expr(&mut self, _: &TypeExpr<TypedMetadata>) {}
+
+    fn visit_expr(&mut self, expr: &Expr<TypedMetadata>) {
+        fn column(term: &Expr<TypedMetadata>) -> bool {
+            matches!(term.meta.get_type(),Ok(TypeExpr::Matrix(_,cols)) if cols==one())
+        }
+        let family = match &expr.raw {
+            RawExpr::Monop(Monop::Transpose, _) => Some(Family::Transpose),
+            RawExpr::Monop(Monop::Nul | Monop::Range, _) => Some(Family::Subspaces),
+            RawExpr::Monop(Monop::Norm2, _) | RawExpr::Binop(Binop::InnerProd, _, _) => {
+                Some(Family::Inner)
+            }
+            RawExpr::ZeroMatrix { .. } | RawExpr::IdentityMatrix { .. } => Some(Family::Algebra),
+            RawExpr::Finop(Finop::Times, factors) => {
+                // Products may be flattened, including (Qx)^T Q x.
+                let mut transposed_column = false;
+                for factor in factors {
+                    if transposed_column && column(factor) {
+                        self.families |= 1 << Family::Inner as u8;
+                        break;
+                    }
+                    transposed_column |= matches!(&factor.raw, RawExpr::Monop(Monop::Transpose, operand) if column(operand));
+                }
+                matches!(
+                    expr.meta.get_type(),
+                    Ok(TypeExpr::Matrix(_, _) | TypeExpr::Real)
+                )
+                .then_some(Family::Algebra)
+            }
+            RawExpr::Finop(Finop::Plus, _) | RawExpr::Monop(Monop::Neg, _) => matches!(
+                expr.meta.get_type(),
+                Ok(TypeExpr::Matrix(_, _) | TypeExpr::Real)
+            )
+            .then_some(Family::Algebra),
+            RawExpr::CmpChain(chain)
+                if chain
+                    .assertions
+                    .iter()
+                    .any(|(op, _)| matches!(op, Cmp::Ge | Cmp::Ne))
+                    && std::iter::once(&chain.start)
+                        .chain(chain.assertions.iter().map(|(_, term)| term))
+                        .any(|t| t.meta.get_type() == Ok(TypeExpr::Real)) =>
+            {
+                Some(Family::Algebra)
+            }
+            _ => None,
+        };
+        if let Some(family) = family {
+            self.families |= 1 << family as u8;
+        }
+        visit::visit_expr(self, expr);
     }
 }
 
@@ -534,7 +630,7 @@ pub(super) fn instances(
         }
     }
     let mut sources = Vec::new();
-    if families.0 != 1 << Family::Transpose as u8 {
+    if families.families != 1 << Family::Transpose as u8 {
         sources.extend(ConstantSource::new(context, goal, None));
         for fact in context.facts() {
             sources.extend(ConstantSource::new(
@@ -555,7 +651,7 @@ pub(super) fn instances(
     let mut known = BTreeMap::new();
     let mut result = Vec::new();
     for schema in LAWS {
-        if families.0 & (1 << schema.family as u8) == 0 {
+        if families.families & (1 << schema.family as u8) == 0 {
             continue;
         }
         let tuples: BTreeSet<Vec<Term>> = match schema.shape {
@@ -661,11 +757,84 @@ mod tests {
         (context, checked)
     }
 
+    #[test]
+    fn operators_select_only_the_related_families() {
+        for (goal, families) in [
+            ("A=A", vec![]),
+            (r"\langle x, x \rangle=0", vec!["inner-product"]),
+            (r"\forall a\in\mathbb R, a\ge0", vec!["algebra"]),
+            (r"\forall U\in\mathbb R^{m+n}, U=U", vec![]),
+            ("A+A=A", vec!["algebra"]),
+            (r"A^\top=A^\top", vec!["transpose"]),
+            (r"\left\lVert x\right\rVert_2=0", vec!["inner-product"]),
+            (r"x^\top x=0", vec!["transpose", "algebra", "inner-product"]),
+            (r"x\in\operatorname{Nul}(A)", vec!["subspaces"]),
+            (r"x\in\operatorname{Range}(A)", vec!["subspaces"]),
+        ] {
+            let (context, checked) = setup(goal);
+            let mut expected = SmtAxiomSet::default().explicit_only();
+            for family in families {
+                expected.insert(family).unwrap();
+            }
+            assert_eq!(
+                SmtAxiomSet::default().resolve(&context, &checked, None, ProofRuleSet::all()),
+                expected,
+                "{goal}"
+            );
+        }
+    }
+
+    #[test]
+    fn focused_premises_and_explicit_additions_control_activation() {
+        let (mut context, premise) = setup(r"x\in\operatorname{Nul}(A)");
+        let id = context.assume(premise, vec![]).unwrap();
+        let goal = context
+            .check(&crate::from_tex::expr(&ratex_parser::parse("A=A").unwrap()).unwrap())
+            .unwrap();
+        let mut options = SmtAxiomSet::default();
+        options.insert("transpose").unwrap();
+        let manual = options.explicit_only();
+        let mut both = manual;
+        both.insert("subspaces").unwrap();
+        assert_eq!(
+            options.resolve(&context, &goal, None, ProofRuleSet::all()),
+            both
+        );
+        assert_eq!(
+            manual.resolve(&context, &goal, None, ProofRuleSet::all()),
+            manual
+        );
+        context.facts.clear();
+        assert_eq!(
+            options.resolve(&context, &goal, Some(&BTreeSet::new()), ProofRuleSet::all()),
+            manual
+        );
+        assert_eq!(
+            options.resolve(
+                &context,
+                &goal,
+                Some(&BTreeSet::from([id])),
+                ProofRuleSet::all()
+            ),
+            both
+        );
+    }
+
     fn catalog_for(context: &ProofContext, goal: &CheckedFormula) -> Vec<Instance> {
         let mut codec = ExprDatatype::scoped_unbounded("axiom_catalog");
         let seeds =
             quantifier::judgment_seeds(context, goal, &mut codec, &Default::default()).unwrap();
-        instances(SmtAxiomSet(15), context, goal, &seeds, &codec).unwrap()
+        instances(
+            SmtAxiomSet {
+                families: 15,
+                automatic: false,
+            },
+            context,
+            goal,
+            &seeds,
+            &codec,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -743,7 +912,7 @@ mod tests {
             )
         };
         assert!(matches!(
-            search(SmtAxiomSet::default()),
+            search(SmtAxiomSet::default().explicit_only()),
             Err(SearchError::NoProofWithinBounds(_))
         ));
         let mut axioms = SmtAxiomSet::default();
