@@ -1482,13 +1482,13 @@ Remaining assumptions (2): $a = b$, $c = d$.
 
 Supporting facts:
 
-- $c = d$
 - $a = b$
+- $c = d$
 
 Proof tree:
 
 $$
-\dfrac{c = d \qquad \dfrac{a = b \qquad \dfrac{}{a + c = a + c}\;(\mathrm{rfl})}{a + c = b + c}\;(\mathrm{subst})}{a + c = b + d}\;(\mathrm{subst})
+\dfrac{\dfrac{a = b}{b = a}\;(\mathrm{symm}) \qquad \dfrac{\dfrac{c = d}{d = c}\;(\mathrm{symm}) \qquad \dfrac{}{b + d = b + d}\;(\mathrm{rfl})}{b + c = b + d}\;(\mathrm{subst})}{a + c = b + d}\;(\mathrm{subst})
 $$
 
 # Permute a conjunction

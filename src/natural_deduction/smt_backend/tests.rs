@@ -122,6 +122,23 @@ pub(super) fn replay(
             deps.extend(other);
             deps
         }
+        NaturalDeductionProof::EqualitySymmetry { premise } => {
+            let (source, deps) = replay_input(c, premise);
+            let RawExpr::CmpChain(chain) = &source.raw else {
+                panic!("expected equality")
+            };
+            let [(Cmp::Eq, rhs)] = chain.assertions.as_slice() else {
+                panic!("expected binary equality")
+            };
+            assert_eq!(
+                *conclusion,
+                Expr::new(RawExpr::CmpChain(CmpChain {
+                    start: rhs.clone(),
+                    assertions: vec![(Cmp::Eq, chain.start.clone())],
+                }))
+            );
+            deps
+        }
         NaturalDeductionProof::EqualityReflexivity => {
             let RawExpr::CmpChain(chain) = &conclusion.raw else {
                 panic!("expected equality")
@@ -429,6 +446,39 @@ fn norm_assumption_allows_reusing_an_unrelated_premise() {
         derivation.assumptions
     );
     assert_eq!(c.store_counts(), before);
+}
+
+#[test]
+fn contextual_equalities_replay_in_both_orientations() {
+    let parse = |tex| crate::from_tex::expr(&ratex_parser::parse(tex).unwrap()).unwrap();
+    let mut c = context_with_naturals(&[], &["x", "y"]);
+    let equality = c.assume(c.check(&parse("x=y")).unwrap(), vec![]).unwrap();
+    let reverse = parse("y=x");
+    let (_, derivation) = search(&c, &reverse, 0, 0).unwrap();
+    assert!(matches!(
+        derivation.proof,
+        NaturalDeductionProof::EqualitySymmetry { .. }
+    ));
+    assert_eq!(
+        replay(&c, &derivation.proof, &reverse),
+        BTreeSet::from([equality])
+    );
+    assert_eq!(derivation.assumptions, BTreeSet::from([equality]));
+
+    let inequality = c.assume(c.check(&parse("y<1")).unwrap(), vec![]).unwrap();
+    let goal = parse("x<1");
+    let (_, derivation) = search(&c, &goal, 1, 2).unwrap();
+    assert!(matches!(derivation.proof, NaturalDeductionProof::Subst {
+        equality: ProofInput::Local { ref proof, .. }, ..
+    } if matches!(**proof, NaturalDeductionProof::EqualitySymmetry { .. })));
+    assert_eq!(
+        replay(&c, &derivation.proof, &goal),
+        BTreeSet::from([equality, inequality])
+    );
+    assert_eq!(
+        derivation.assumptions,
+        BTreeSet::from([equality, inequality])
+    );
 }
 
 #[test]
@@ -1909,6 +1959,7 @@ fn inferred_dependencies_reuse_existing_witness_discharge_and_scope_policy() {
         input_limits(&child, &goal, 1, 3).into(),
         &Timings::default(),
         Some(&selected),
+        3,
     )
     .unwrap();
     assert!(d.assumptions.contains(&dependency));

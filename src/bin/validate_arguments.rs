@@ -32,9 +32,10 @@ Options:
 
 With no backend flags, QF_RA and local natural deduction are enabled.
 If any backend flags are present, only the named backends are enabled.
-SMT proof search uses a 15-second solver timeout and 3 rule slots. Formula slots,
-type slots, and finite-operator arity grow with the conclusion and available
-premises. Proof width supports all rule inputs at that arity. Use --smt-headroom 0
+SMT proof search tries 2 and 3 rule slots with focused premises, then 3 with the
+full context if it differs. Each stage has a 30-second solver timeout. Formula
+slots, type slots, and finite-operator arity grow with the inputs to each stage.
+Proof width supports all rule inputs at that arity. Use --smt-headroom 0
 to size the adaptive bounds without extra capacity. This option requires
 --natural-deduction-smt. Parse-only mode takes no validation options.
 ";
@@ -163,8 +164,10 @@ fn parse_command() -> Result<Option<Command>, String> {
             return Err("--smt-headroom requires --natural-deduction-smt".into());
         }
         if smt {
-            config.natural_deduction_smt =
-                Some(SearchSizing::Adaptive(smt_headroom.unwrap_or_default()));
+            config.natural_deduction_smt = Some(SearchSizing::AdaptiveWithTimeout {
+                headroom: smt_headroom.unwrap_or_default(),
+                timeout_ms: 30_000,
+            });
         }
         let output = output.ok_or("validation requires --output PATH")?;
         if timings
@@ -274,6 +277,11 @@ fn report_progress(progress: ValidationProgress<'_>) {
         progress.claim.as_latex()
     );
     eprintln!("{}", line.replace(['\r', '\n'], " "));
+    for check in &progress.validation.checks {
+        if let StepCheck::SmtSearchStage(stage) = check {
+            eprintln!("  SMT: {}", stage.to_string().replace(['\r', '\n'], " "));
+        }
+    }
 }
 
 impl Command {

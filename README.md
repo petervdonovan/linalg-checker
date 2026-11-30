@@ -16,9 +16,11 @@ Validation requires an output path and defaults to QF_RA and local natural
 deduction. Pass any combination of `--qf-ra`, `--natural-deduction`, and
 `--natural-deduction-smt` to run exactly those backends. The maximum dimension
 defaults to 2 and can be set with `--max-dimension N`. SMT natural deduction
-uses three rule slots and a 15-second solver timeout per search. Formula slots,
-type slots, and finite-operator arity adapt to the conclusion and available
-premises, with 20% headroom rounded up. Proof inputs are sized to support the
+tries two and then three rule slots with the givens and previous step, followed
+by three slots with the full context when it differs. Each stage has a 30-second
+solver timeout. The report includes each attempted stage. Formula slots, type
+slots, and finite-operator arity adapt to that stage's inputs, with 20% headroom
+rounded up. Proof inputs are sized to support the
 rules at that arity. With `--natural-deduction-smt`, use `--smt-headroom 0`
 for no extra capacity or pass another nonnegative decimal fraction.
 

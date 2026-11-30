@@ -160,6 +160,10 @@ impl SmtHeadroom {
 pub enum SearchSizing {
     Fixed(SearchLimits),
     Adaptive(SmtHeadroom),
+    AdaptiveWithTimeout {
+        headroom: SmtHeadroom,
+        timeout_ms: u32,
+    },
 }
 
 impl From<SearchLimits> for SearchSizing {

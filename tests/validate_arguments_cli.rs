@@ -105,12 +105,28 @@ fn adaptive_smt_search_accepts_zero_headroom() {
         assert!(status(&run, 0).is_empty());
         let rendered = fs::read_to_string(&output).unwrap();
         assert!(rendered.contains(r"\mathrm{rfl}"), "{rendered}");
+        let first = rendered.find("No proof within 2 slots").unwrap();
+        let second = rendered.find("No proof within 3 slots").unwrap();
+        assert!(first < second, "{rendered}");
+        assert!(
+            rendered.contains("Found a proof within 2 slots"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("using the full context"), "{rendered}");
         assert!(rendered.contains("3 rule slots, 3 premises, finop arity 2"));
         assert!(
             rendered.contains(&format!("expression slots {cap} formula, 2 term, 1 type")),
             "{rendered}"
         );
     }
+    let run = validate(&input, &output, &["--natural-deduction-smt", "--verbose"]);
+    let stderr = status(&run, 0);
+    assert!(
+        stderr.find("No proof within 2 slots").unwrap()
+            < stderr.find("No proof within 3 slots").unwrap()
+    );
+    let help = cli().arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("30-second solver timeout"));
 }
 
 #[test]

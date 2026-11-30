@@ -786,15 +786,16 @@ pub(super) fn validate_claim(
     if proof.is_none()
         && let Some(sizing) = run.config.natural_deduction_smt
     {
-        let (result, validation) = smt_proof::prove(
+        let (result, diagnostics) = smt_proof::prove(
             context,
             &checked,
             prepared.as_deref(),
             previous,
             sizing,
             run,
+            &mut validation.checks,
         );
-        smt_validation = validation;
+        smt_validation = diagnostics;
         match result {
             Ok(derivation) => {
                 proof = Some(vec![derivation]);

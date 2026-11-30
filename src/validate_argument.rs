@@ -72,7 +72,63 @@ impl From<ModelFindingError> for ArgumentValidationError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmtStageOutcome {
+    Proved,
+    NoProofWithinBounds(SearchLimits),
+    TimedOut { reason: String },
+    SearchFailed { message: String },
+    DefinednessRejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmtPremiseScope {
+    Focused,
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtSearchStage {
+    pub rule_slots: usize,
+    pub premises: SmtPremiseScope,
+    pub outcome: SmtStageOutcome,
+}
+
+impl std::fmt::Display for SmtSearchStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scope = match self.premises {
+            SmtPremiseScope::Focused => "the givens and previous step",
+            SmtPremiseScope::Full => "the full context",
+        };
+        let slots = self.rule_slots;
+        match &self.outcome {
+            SmtStageOutcome::Proved => {
+                write!(f, "Found a proof within {slots} slots using {scope}.")
+            }
+            SmtStageOutcome::NoProofWithinBounds(_) => {
+                write!(f, "No proof within {slots} slots using {scope}.")
+            }
+            SmtStageOutcome::TimedOut { reason } => {
+                write!(f, "Timed out with {slots} slots using {scope} ({reason}).")
+            }
+            SmtStageOutcome::SearchFailed { message } => {
+                write!(
+                    f,
+                    "Search failed with {slots} slots using {scope} ({message})."
+                )
+            }
+            SmtStageOutcome::DefinednessRejected => {
+                write!(
+                    f,
+                    "Proof failed definedness checks with {slots} slots using {scope}."
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepCheck {
+    SmtSearchStage(SmtSearchStage),
     NaturalDeduction {
         proof: crate::natural_deduction::NaturalDeductionProof,
         conclusion: Expr<()>,

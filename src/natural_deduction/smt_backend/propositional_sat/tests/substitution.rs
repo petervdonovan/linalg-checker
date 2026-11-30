@@ -12,7 +12,14 @@ fn equal(lhs: Expr<()>, rhs: Expr<()>) -> Expr<()> {
 fn step(c: &ProofContext, goal: &Expr<()>, cap: usize) -> Option<Derivation> {
     let query = SatQuery::build(c, goal, &SurfaceInterpreter, bounds(1, cap, 3, 2)).unwrap();
     query.solver.assert(query.rule(0, Subst));
-    for (p, leaf) in [0, 1].into_iter().enumerate() {
+    let original = query
+        .inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, input)| {
+            (input.premise.is_some() && input.symmetry_source.is_none()).then_some(index)
+        });
+    for (p, leaf) in original.enumerate() {
         query
             .solver
             .assert(&query.routing.picks(Some((0, p)))[&SourceIndex::Leaf(leaf)]);
@@ -49,13 +56,12 @@ fn subsets_agree_with_concrete_reference_and_replay() {
             .map(|i| vec![i])
             .collect();
         assert_eq!(proof.is_some(), mask & 4 != 0 && !indices.is_empty());
-        // Negation has no introduction/elimination rules in this backend. At
-        // one slot comm can also permute the source's single q.
+        // Commutativity can move the single q, and the reversed equality can
+        // replace it with p.
+        let reachable = mask == 0 || mask & 4 != 0 || mask.count_ones() == 1;
         match run(&opaque, &negate(goal.clone()), bounds(1, 2, 3, 2)) {
-            Ok(_) => assert!(mask & 4 != 0 || mask.count_ones() == 1),
-            Err(SearchError::NoProofWithinBounds(_)) => {
-                assert!(mask & 4 == 0 && mask.count_ones() != 1)
-            }
+            Ok(_) => assert!(reachable),
+            Err(SearchError::NoProofWithinBounds(_)) => assert!(!reachable),
             Err(e) => panic!("unexpected error for occurrence mask {mask}: {e}"),
         }
         if let Some(d) = proof {

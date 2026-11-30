@@ -15,6 +15,7 @@ impl NaturalDeductionProof {
             Self::Assoc { .. } => "\\mathrm{assoc}",
             Self::Subst { .. } => "\\mathrm{subst}",
             Self::EqualityReflexivity => "\\mathrm{rfl}",
+            Self::EqualitySymmetry { .. } => "\\mathrm{symm}",
             Self::Reuse {
                 kind: ReuseKind::Elaborated,
                 ..

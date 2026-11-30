@@ -357,6 +357,19 @@ pub(crate) enum Part {
 }
 
 impl ExprDatatype {
+    pub(crate) fn reversed_equality(&self, value: &Datatype) -> Result<Option<Datatype>, Error> {
+        if !value.decl().name().ends_with(".Compare") {
+            return Ok(None);
+        }
+        let operator = field(value, 0)?;
+        if self.schema.comparison.decode(&operator)? != crate::Cmp::Eq {
+            return Ok(None);
+        }
+        let lhs = field(value, 1)?;
+        let rhs = field(value, 2)?;
+        Ok((lhs != rhs).then(|| self.node("Compare", &[operator, rhs, lhs])))
+    }
+
     pub(crate) fn literal(&self, n: u64) -> Datatype {
         self.node("NatLiteral", &[self.natural(n)])
     }

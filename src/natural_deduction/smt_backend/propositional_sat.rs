@@ -52,6 +52,7 @@ fn invalid(reason: &str) -> SearchError {
 struct Input {
     formula: Option<Tree>, // None for an oversized concrete source
     premise: Option<Premise>,
+    symmetry_source: Option<Datatype>,
     dependencies: BTreeSet<usize>,
 }
 
@@ -66,6 +67,8 @@ fn adaptive_limits<'a>(
     formulas: impl Iterator<Item = &'a Datatype>,
     seeds: &[quantifier::Seed],
     headroom: SmtHeadroom,
+    max_rule_slots: usize,
+    timeout_ms: u32,
 ) -> Result<SearchLimits, SearchError> {
     const TERM_SLOTS: usize = 2;
     let (mut formula, mut ty, mut arity) = (0, 0, 0);
@@ -91,7 +94,7 @@ fn adaptive_limits<'a>(
             "adaptive premise width overflow",
         ))?;
     Ok(SearchLimits {
-        max_rule_slots: 3,
+        max_rule_slots,
         max_premises,
         max_finop_arity,
         expressions: ExpressionLimits {
@@ -100,7 +103,7 @@ fn adaptive_limits<'a>(
             ty: headroom.expand(ty)?.max(1),
         },
         max_root_dependencies: None,
-        timeout_ms: Some(ADAPTIVE_TIMEOUT_MS),
+        timeout_ms: Some(timeout_ms),
     })
 }
 
@@ -120,6 +123,7 @@ pub(super) struct SolverOptions {
     pub shortcuts: bool,
     pub bos: Bos,
     pub threads: std::num::NonZeroU32,
+    pub adaptive_slots: usize,
 }
 impl SolverOptions {
     pub fn production() -> Self {
@@ -127,6 +131,7 @@ impl SolverOptions {
             shortcuts: true,
             bos: Bos::PRODUCTION,
             threads: std::num::NonZeroU32::MIN,
+            adaptive_slots: 3,
         }
     }
 }
@@ -179,9 +184,15 @@ impl<'a> SatQuery<'a> {
             shortcuts,
             bos,
             threads,
+            adaptive_slots,
         } = options;
         let sizing = sizing.into();
-        if matches!(sizing, SearchSizing::Fixed(limits) if limits.timeout_ms == Some(0)) {
+        let timeout = match sizing {
+            SearchSizing::Fixed(limits) => limits.timeout_ms,
+            SearchSizing::Adaptive(_) => Some(ADAPTIVE_TIMEOUT_MS),
+            SearchSizing::AdaptiveWithTimeout { timeout_ms, .. } => Some(timeout_ms),
+        };
+        if timeout == Some(0) {
             return Err(SearchError::InvalidOptions("timeout must be positive"));
         }
         let checked = interpreter
@@ -192,7 +203,7 @@ impl<'a> SatQuery<'a> {
         // The codec can therefore encode concrete inputs once, before sizing.
         let mut codec = match sizing {
             SearchSizing::Fixed(limits) => ExprDatatype::scoped(&namespace, limits.max_finop_arity),
-            SearchSizing::Adaptive(_) => ExprDatatype::scoped_unbounded(&namespace),
+            _ => ExprDatatype::scoped_unbounded(&namespace),
         };
         let mut variables = context.types.types.keys().collect::<Vec<_>>();
         variables.sort();
@@ -216,12 +227,17 @@ impl<'a> SatQuery<'a> {
         for (premise, derivation) in context_sources(context) {
             let v =
                 codec.encode_checked(&context.analyzed_view(&premise).expect("checked premise"))?;
-            let deps = derivation
+            let deps: BTreeSet<_> = derivation
                 .assumptions
                 .iter()
                 .map(|id| ambient.binary_search(id).unwrap())
                 .collect();
-            leaves.push((premise, v, deps));
+            if let Some(reversed) = codec.reversed_equality(&v)? {
+                leaves.push((premise.clone(), v.clone(), deps.clone(), None));
+                leaves.push((premise, reversed, deps, Some(v)));
+            } else {
+                leaves.push((premise, v, deps, None));
+            }
         }
         let indices = ambient
             .iter()
@@ -232,7 +248,7 @@ impl<'a> SatQuery<'a> {
         let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
         let formulas = std::iter::once(&target_value)
             .chain(assumption_values.iter().flatten())
-            .chain(leaves.iter().map(|(_, value, _)| value));
+            .chain(leaves.iter().map(|(_, value, _, _)| value));
         let operators = codec.sat_query_operators(
             formulas
                 .clone()
@@ -240,9 +256,15 @@ impl<'a> SatQuery<'a> {
         )?;
         let limits = match sizing {
             SearchSizing::Fixed(limits) => limits,
-            SearchSizing::Adaptive(headroom) => {
-                adaptive_limits(&codec, formulas, &seeds, headroom)?
-            }
+            SearchSizing::Adaptive(headroom)
+            | SearchSizing::AdaptiveWithTimeout { headroom, .. } => adaptive_limits(
+                &codec,
+                formulas,
+                &seeds,
+                headroom,
+                adaptive_slots,
+                timeout.unwrap(),
+            )?,
         };
         let tactic = z3::Tactic::new("sat");
         let mut sat_params = Params::new();
@@ -295,10 +317,11 @@ impl<'a> SatQuery<'a> {
             .map(|value| value.as_ref().map(ground).transpose().map(Option::flatten))
             .collect::<Result<Vec<_>, _>>()?;
         let mut inputs = Vec::new();
-        for (premise, v, dependencies) in leaves {
+        for (premise, v, dependencies, symmetry_source) in leaves {
             inputs.push(Input {
                 formula: ground(&v)?,
                 premise: Some(premise),
+                symmetry_source,
                 dependencies,
             });
         }
@@ -332,6 +355,7 @@ impl<'a> SatQuery<'a> {
             inputs.push(Input {
                 formula: Some(formula.clone()),
                 premise: None,
+                symmetry_source: None,
                 dependencies: BTreeSet::from([assumptions.len()]),
             });
             assumptions.push(Some(formula));
@@ -725,7 +749,7 @@ pub(crate) fn find_proof_with_sizing(
     sizing: SearchSizing,
     timings: &Timings,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
-    find_proof_with_assumptions(context, goal, interpreter, sizing, timings, None)
+    find_proof_with_assumptions(context, goal, interpreter, sizing, timings, None, 3)
 }
 
 pub(crate) fn find_proof_with_assumptions(
@@ -735,6 +759,7 @@ pub(crate) fn find_proof_with_assumptions(
     sizing: SearchSizing,
     timings: &Timings,
     selected_assumptions: Option<&BTreeSet<AssumptionId>>,
+    adaptive_slots: usize,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
     find_proof_with_options(
         context,
@@ -742,7 +767,10 @@ pub(crate) fn find_proof_with_assumptions(
         interpreter,
         sizing,
         timings,
-        SolverOptions::production(),
+        SolverOptions {
+            adaptive_slots,
+            ..SolverOptions::production()
+        },
         selected_assumptions,
     )
 }
@@ -769,7 +797,7 @@ pub(super) fn find_proof_with_options(
             selected_assumptions,
         )?
     };
-    if matches!(sizing, SearchSizing::Adaptive(_)) {
+    if !matches!(sizing, SearchSizing::Fixed(_)) {
         check_adaptive(&query, timings)?;
     } else {
         let status = timings.check(&query.solver, "z3_sat_ms");
@@ -787,7 +815,7 @@ pub(super) fn find_proof_with_options(
 fn check_adaptive(query: &SatQuery<'_>, timings: &Timings) -> Result<(), SearchError> {
     // Active slots are a prefix. Prefer a shorter proof so extra capacity does
     // not introduce speculative intermediate formulas when a direct proof fits.
-    let timeout = std::time::Duration::from_millis(u64::from(ADAPTIVE_TIMEOUT_MS));
+    let timeout = std::time::Duration::from_millis(u64::from(query.limits.timeout_ms.unwrap()));
     let started = std::time::Instant::now();
     let _solve = timings.scope("z3_sat_ms");
     for allowed in 0..=query.slots.len() {
@@ -1010,16 +1038,32 @@ impl SatQuery<'_> {
                     let meaning = self.codec.surface(&value)?;
                     let input = if let Some(premise) = &leaf.premise {
                         let input = super::super::proof::view_input(self.context, premise);
-                        if input.conclusion() == &meaning {
+                        let original = if let Some(source) = &leaf.symmetry_source {
+                            if self.codec.reversed_equality(source)?.as_ref() != Some(&value) {
+                                return Err(invalid("incorrect equality symmetry"));
+                            }
+                            self.codec.surface(source)?
+                        } else {
+                            meaning.clone()
+                        };
+                        let input = if input.conclusion() == &original {
                             input
                         } else {
                             ProofInput::local(
-                                meaning,
+                                original,
                                 NaturalDeductionProof::Reuse {
                                     premise: input,
                                     kind: ReuseKind::Resolved,
                                 },
                             )
+                        };
+                        if leaf.symmetry_source.is_some() {
+                            ProofInput::local(
+                                meaning,
+                                NaturalDeductionProof::EqualitySymmetry { premise: input },
+                            )
+                        } else {
+                            input
                         }
                     } else {
                         check_formula(&meaning)?;

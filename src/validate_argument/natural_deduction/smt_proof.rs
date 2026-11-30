@@ -23,32 +23,180 @@ pub(super) fn prove(
     previous: Option<nd::FactId>,
     sizing: SearchSizing,
     run: &mut ValidationRun,
+    checks: &mut Vec<StepCheck>,
 ) -> (Result<nd::Derivation, String>, StepValidationData) {
     let given_assumptions: BTreeSet<_> = run.given_sources.iter().map(|&(id, _)| id).collect();
     let given_facts: BTreeSet<_> = run.given_sources.iter().map(|&(_, id)| id).collect();
     let selected =
         |fact: &nd::Fact| Some(fact.id()) == previous || given_facts.contains(&fact.id());
-    if given_assumptions.len() != context.assumptions().len()
-        || context.facts().iter().any(|fact| !selected(fact))
-    {
+    let focused = (given_assumptions.len() != context.assumptions().len()
+        || context.facts().iter().any(|fact| !selected(fact)))
+    .then(|| {
         let mut focused = context.clone();
         focused.facts.retain(selected);
-        let result = attempt(
-            &focused,
-            Some(&given_assumptions),
+        focused
+    });
+    run_stages(sizing, focused.is_some(), checks, |premises, rule_slots| {
+        let reduced = focused
+            .as_ref()
+            .filter(|_| premises == SmtPremiseScope::Focused);
+        attempt(
+            reduced.unwrap_or(context),
+            reduced.map(|_| &given_assumptions),
             context,
             conclusion,
             prepared,
             sizing,
+            rule_slots,
             run,
-        );
-        if result.0.is_ok() {
-            return result;
-        }
-    }
-    attempt(context, None, context, conclusion, prepared, sizing, run)
+        )
+    })
 }
 
+fn run_stages<T>(
+    sizing: SearchSizing,
+    contexts_differ: bool,
+    checks: &mut Vec<StepCheck>,
+    mut attempt: impl FnMut(SmtPremiseScope, usize) -> (Result<T, AttemptFailure>, StepValidationData),
+) -> (Result<T, String>, StepValidationData) {
+    let mut stages = search_stages(sizing, contexts_differ).peekable();
+    while let Some((premises, rule_slots)) = stages.next() {
+        let (result, validation) = attempt(premises, rule_slots);
+        if !matches!(sizing, SearchSizing::Fixed(_)) {
+            let outcome = match &result {
+                Ok(_) => SmtStageOutcome::Proved,
+                Err(AttemptFailure::Search(SearchError::NoProofWithinBounds(limits))) => {
+                    SmtStageOutcome::NoProofWithinBounds(*limits)
+                }
+                Err(AttemptFailure::Search(SearchError::Timeout { reason })) => {
+                    SmtStageOutcome::TimedOut {
+                        reason: reason.clone(),
+                    }
+                }
+                Err(AttemptFailure::Search(error)) => SmtStageOutcome::SearchFailed {
+                    message: error.to_string(),
+                },
+                Err(AttemptFailure::Definedness) => SmtStageOutcome::DefinednessRejected,
+            };
+            checks.push(StepCheck::SmtSearchStage(SmtSearchStage {
+                premises,
+                rule_slots,
+                outcome,
+            }));
+        }
+        if result.is_ok() || stages.peek().is_none() {
+            let result = result.map_err(|failure| match failure {
+                AttemptFailure::Search(error) => format!("SMT proof search: {error}."),
+                AttemptFailure::Definedness => {
+                    "Could not establish definedness for the SMT proof.".into()
+                }
+            });
+            return (result, validation);
+        }
+    }
+    unreachable!("every sizing has at least one search stage")
+}
+
+fn search_stages(
+    sizing: SearchSizing,
+    contexts_differ: bool,
+) -> impl Iterator<Item = (SmtPremiseScope, usize)> {
+    use SmtPremiseScope::{Focused, Full};
+    let stages = match sizing {
+        SearchSizing::Fixed(limits) => [
+            None,
+            contexts_differ.then_some((Focused, limits.max_rule_slots)),
+            Some((Full, limits.max_rule_slots)),
+        ],
+        _ => [
+            Some((Focused, 2)),
+            Some((Focused, 3)),
+            contexts_differ.then_some((Full, 3)),
+        ],
+    };
+    stages.into_iter().flatten()
+}
+
+enum AttemptFailure {
+    Search(SearchError),
+    Definedness,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_search_keeps_failures_and_continues_after_timeout() {
+        use SmtPremiseScope::{Focused, Full};
+        let sizing = SearchSizing::AdaptiveWithTimeout {
+            headroom: Default::default(),
+            timeout_ms: 30_000,
+        };
+        let limits = nd::smt_backend::SearchLimits {
+            max_rule_slots: 2,
+            max_premises: 3,
+            max_finop_arity: 2,
+            expressions: nd::smt_backend::ExpressionLimits {
+                formula: 2,
+                term: 2,
+                ty: 1,
+            },
+            max_root_dependencies: None,
+            timeout_ms: Some(30_000),
+        };
+        let mut checks = Vec::new();
+        let (result, _) = run_stages(sizing, true, &mut checks, |scope, slots| {
+            let result = match (scope, slots) {
+                (Focused, 2) => Err(SearchError::NoProofWithinBounds(limits)),
+                (Focused, 3) => Err(SearchError::Timeout {
+                    reason: "timeout".into(),
+                }),
+                (Full, 3) => Ok(()),
+                _ => panic!("unexpected stage"),
+            };
+            (
+                result.map_err(AttemptFailure::Search),
+                StepValidationData::default(),
+            )
+        });
+        assert!(result.is_ok());
+        assert!(matches!(
+            checks.as_slice(),
+            [
+                StepCheck::SmtSearchStage(SmtSearchStage {
+                    premises: Focused,
+                    rule_slots: 2,
+                    outcome: SmtStageOutcome::NoProofWithinBounds(_)
+                }),
+                StepCheck::SmtSearchStage(SmtSearchStage {
+                    premises: Focused,
+                    rule_slots: 3,
+                    outcome: SmtStageOutcome::TimedOut { .. }
+                }),
+                StepCheck::SmtSearchStage(SmtSearchStage {
+                    premises: Full,
+                    rule_slots: 3,
+                    outcome: SmtStageOutcome::Proved
+                }),
+            ]
+        ));
+        assert_eq!(
+            search_stages(sizing, false).collect::<Vec<_>>(),
+            [(Focused, 2), (Focused, 3)]
+        );
+
+        checks.clear();
+        let (result, _) = run_stages(sizing, true, &mut checks, |scope, slots| {
+            assert_eq!((scope, slots), (Focused, 2));
+            (Ok(()), StepValidationData::default())
+        });
+        assert!(result.is_ok());
+        assert_eq!(checks.len(), 1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attempt(
     search_context: &nd::ProofContext,
     selected_assumptions: Option<&BTreeSet<nd::AssumptionId>>,
@@ -56,8 +204,9 @@ fn attempt(
     conclusion: &nd::CheckedFormula,
     prepared: Option<&PreparedExpression>,
     sizing: SearchSizing,
+    rule_slots: usize,
     run: &mut ValidationRun,
-) -> (Result<nd::Derivation, String>, StepValidationData) {
+) -> (Result<nd::Derivation, AttemptFailure>, StepValidationData) {
     let mut validation = StepValidationData::default();
     let result = search(
         search_context,
@@ -65,8 +214,9 @@ fn attempt(
         sizing,
         &run.timings,
         selected_assumptions,
+        rule_slots,
     )
-    .map_err(|error| format!("SMT proof search: {error}."))
+    .map_err(AttemptFailure::Search)
     .and_then(|mut derivation| {
         if check(
             conclusion,
@@ -78,7 +228,7 @@ fn attempt(
         ) {
             Ok(derivation)
         } else {
-            Err("Could not establish definedness for the SMT proof.".into())
+            Err(AttemptFailure::Definedness)
         }
     });
     (result, validation)
@@ -90,6 +240,7 @@ fn search(
     sizing: SearchSizing,
     timings: &Timings,
     selected_assumptions: Option<&BTreeSet<nd::AssumptionId>>,
+    rule_slots: usize,
 ) -> Result<nd::Derivation, SearchError> {
     let search_timings = Timings::default();
     search_timings.set_enabled(timings.enabled());
@@ -100,6 +251,7 @@ fn search(
         sizing,
         &search_timings,
         selected_assumptions,
+        rule_slots,
     );
     for (name, time) in search_timings.times() {
         let name = if name == "total_ms" {

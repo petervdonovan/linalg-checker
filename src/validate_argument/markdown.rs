@@ -159,6 +159,33 @@ fn validation_details(
     validation: &StepValidationData,
     expressions: &[Expr<()>],
 ) -> Option<String> {
+    let summary = validation_summary(sentence, validation, expressions);
+    let stages = validation
+        .checks
+        .iter()
+        .filter_map(|check| match check {
+            StepCheck::SmtSearchStage(stage) => Some(format!("- {stage}")),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if stages.is_empty() {
+        return summary;
+    }
+    let details = format!(
+        "<details>\n<summary>SMT search stages</summary>\n\n{}\n</details>",
+        stages.join("\n"),
+    );
+    Some(summary.map_or_else(
+        || details.clone(),
+        |summary| format!("{summary}\n\n{details}"),
+    ))
+}
+
+fn validation_summary(
+    sentence: &Expr<()>,
+    validation: &StepValidationData,
+    expressions: &[Expr<()>],
+) -> Option<String> {
     if let Some(StepCheck::Counterexample { model, .. }) = validation
         .checks
         .iter()

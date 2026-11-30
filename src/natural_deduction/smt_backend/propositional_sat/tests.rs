@@ -153,6 +153,62 @@ fn query_appends_extra_heads_from_assumptions_premise_views_and_judgment_types()
 }
 
 #[test]
+fn focused_adaptive_bounds_exclude_omitted_fact_and_reflexivity_has_one_source() {
+    let reflexive = Expr::new(RawExpr::CmpChain(CmpChain {
+        start: Expr::new(RawExpr::NatLiteral(1)),
+        assertions: vec![(Cmp::Eq, Expr::new(RawExpr::NatLiteral(1)))],
+    }));
+    let mut context = context(&[reflexive.clone()]);
+    let focused = context.clone();
+    let large = implication(
+        atom("p"),
+        implication(atom("q"), implication(atom("r"), atom("s"))),
+    );
+    context
+        .record_external(context.check(&large).unwrap(), vec![])
+        .unwrap();
+    let given = focused.assumptions.keys().copied().collect();
+    let sizing = SearchSizing::AdaptiveWithTimeout {
+        headroom: "0".parse().unwrap(),
+        timeout_ms: 30_000,
+    };
+    let first = SatQuery::build_with_options(
+        &focused,
+        &reflexive,
+        &SurfaceInterpreter,
+        sizing,
+        SolverOptions {
+            adaptive_slots: 2,
+            ..SolverOptions::production()
+        },
+        Some(&given),
+    )
+    .unwrap();
+    assert_eq!(first.slots.len(), 2);
+    assert_eq!(first.limits.timeout_ms, Some(30_000));
+    assert_eq!(first.limits.expressions.formula, 1);
+    assert_eq!(
+        first
+            .inputs
+            .iter()
+            .filter(|input| input.premise.is_some())
+            .count(),
+        1
+    );
+    let full = SatQuery::build_with_options(
+        &context,
+        &reflexive,
+        &SurfaceInterpreter,
+        sizing,
+        SolverOptions::production(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(full.slots.len(), 3);
+    assert_eq!(full.limits.expressions.formula, 3);
+}
+
+#[test]
 fn adaptive_bounds_fit_premises_and_judgment_types() {
     let mut codec = ExprDatatype::scoped_unbounded("adaptive_size");
     let p = atom("p");
@@ -184,6 +240,8 @@ fn adaptive_bounds_fit_premises_and_judgment_types() {
             [&conclusion, &premise].into_iter(),
             &seeds,
             headroom,
+            3,
+            ADAPTIVE_TIMEOUT_MS,
         )
         .unwrap()
     };
