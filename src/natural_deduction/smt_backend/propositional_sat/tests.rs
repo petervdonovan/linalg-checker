@@ -117,6 +117,7 @@ fn query_appends_extra_heads_from_assumptions_premise_views_and_judgment_types()
             &SurfaceInterpreter,
             sizing,
             SolverOptions::production(),
+            None,
         )
         .unwrap();
         let baseline_len = Syntax::with_arity(
@@ -704,6 +705,7 @@ fn proof_active_shortcuts_follow_from_baseline() {
             bos: Bos::Off,
             ..SolverOptions::production()
         },
+        None,
     )
     .unwrap();
     let active = query

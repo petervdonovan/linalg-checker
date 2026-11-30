@@ -292,6 +292,7 @@ impl Argument {
             max_dimension,
             next_tracker: 0,
             givens: Vec::new(),
+            given_sources: Vec::new(),
             lexical_expressions: Vec::new(),
             lowering: natural_deduction::LoweringCache::default(),
             argument: &self.name,
@@ -360,6 +361,10 @@ struct ValidationRun<'a, 'observer> {
     timings: Timings,
     config: ValidationOptions,
     givens: Vec<PreparedExpression>,
+    given_sources: Vec<(
+        crate::natural_deduction::AssumptionId,
+        crate::natural_deduction::FactId,
+    )>,
     lexical_expressions: Vec<Expr<()>>,
     lowering: natural_deduction::LoweringCache,
     max_dimension: u64,

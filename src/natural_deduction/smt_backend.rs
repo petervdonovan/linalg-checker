@@ -4,6 +4,8 @@
 use super::*;
 mod propositional_sat;
 pub use propositional_sat::find_proof;
+pub(crate) use propositional_sat::find_proof_with_assumptions;
+#[cfg(test)]
 pub(crate) use propositional_sat::find_proof_with_sizing;
 mod quantifier;
 mod routing;

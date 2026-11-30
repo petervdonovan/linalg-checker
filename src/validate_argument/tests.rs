@@ -45,6 +45,183 @@ fn sentence(argument: &Argument, index: usize) -> &super::ArgumentStep {
     step
 }
 
+fn validate_focused_smt(input: &str) -> Argument {
+    use crate::natural_deduction::smt_backend::{ExpressionLimits, SearchLimits};
+
+    let mut argument = Argument::parse_str(input);
+    argument
+        .validate_with_config(
+            2,
+            &Timings::default(),
+            super::ValidationConfig {
+                qf_ra: true,
+                natural_deduction: false,
+                natural_deduction_smt: Some(SearchLimits {
+                    max_rule_slots: 1,
+                    max_premises: 2,
+                    max_finop_arity: 2,
+                    expressions: ExpressionLimits {
+                        formula: 4,
+                        term: 0,
+                        ty: 1,
+                    },
+                    max_root_dependencies: None,
+                    timeout_ms: Some(5000),
+                }),
+            },
+        )
+        .unwrap();
+    argument
+}
+
+#[test]
+fn smt_prefers_the_previous_step_and_skips_an_unencodable_older_fact() {
+    let argument = validate_focused_smt(
+        r"# Focused SMT
+
+Given:
+
+- $x \in \mathbb{R}$
+- $x = 0$
+- $x = 0 \implies x \le 0$
+- $x \le 0 \implies x < 1$
+
+WTS $x < 1$
+
+1. $4 = 4$
+2. $1 = 1$
+3. $x \le 0$",
+    );
+    assert!(
+        sentence(&argument, 0)
+            .validation
+            .checks
+            .iter()
+            .any(|check| matches!(check, StepCheck::Unsat { .. }))
+    );
+    assert!(
+        sentence(&argument, 2)
+            .validation
+            .checks
+            .iter()
+            .any(|check| matches!(
+                check,
+                StepCheck::NaturalDeduction {
+                    proof: NdProof::ImplicationElimination { .. },
+                    ..
+                }
+            ))
+    );
+    assert!(argument.root.validation.checks.iter().any(|check| matches!(
+        check,
+        StepCheck::NaturalDeduction {
+            proof: NdProof::ImplicationElimination { .. },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn smt_retries_with_older_facts_when_the_previous_step_is_insufficient() {
+    let argument = validate_focused_smt(
+        r"# Full-context retry
+
+Given:
+
+- $x \in \mathbb{R}$
+
+WTS $x - x = 0$
+
+1. $x - x = 0$
+2. $1 = 1$",
+    );
+    assert!(
+        sentence(&argument, 0)
+            .validation
+            .checks
+            .iter()
+            .any(|check| matches!(check, StepCheck::Unsat { .. }))
+    );
+    assert!(argument.root.validation.checks.iter().any(|check| matches!(
+        check,
+        StepCheck::NaturalDeduction {
+            proof: NdProof::Reuse {
+                kind: ReuseKind::Literal,
+                ..
+            },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_failed_step_clears_the_focused_smt_premise() {
+    let argument = validate_focused_smt(
+        r"# Failed previous step
+
+WTS $1 = 1$
+
+1. $4 = 4$
+2. $1 = 0$",
+    );
+    assert!(
+        sentence(&argument, 1)
+            .validation
+            .checks
+            .iter()
+            .any(|check| matches!(check, StepCheck::Counterexample { .. }))
+    );
+    assert!(argument.root.validation.checks.iter().any(|check| matches!(
+        check,
+        StepCheck::NaturalDeduction {
+            proof: NdProof::EqualityReflexivity,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn smt_uses_the_exported_statement_after_nested_and_induction_goals() {
+    for input in [
+        r"# Nested goal
+
+WTS $\forall x \in \mathbb{R}, x = x$
+
+1. $4 = 4$
+2. Given:
+
+   - $x \in \mathbb{R}$
+
+   WTS $x = x$",
+        r"# Induction goal
+
+WTS $\forall n \in \mathbb{N}, n = n$
+
+1. $4 = 4$
+2. WTS $n = n$ by induction on $n$
+
+   1. WTS $0 = 0$
+   2. Given:
+
+      - $n = n$
+
+      WTS $n + 1 = n + 1$",
+    ] {
+        let argument = validate_focused_smt(input);
+        assert!(
+            argument.root.validation.checks.iter().any(|check| matches!(
+                check,
+                StepCheck::NaturalDeduction {
+                    proof: NdProof::Reuse { .. },
+                    ..
+                }
+            )),
+            "{}",
+            argument
+        );
+    }
+}
+
 #[test]
 fn pending_argument_round_trips() {
     let argument = Argument::parse_str(ARGUMENT);
@@ -1389,6 +1566,7 @@ WTS $a > 0$"#,
         max_dimension: 2,
         next_tracker: 0,
         givens: Vec::new(),
+        given_sources: Vec::new(),
         lexical_expressions: Vec::new(),
         lowering: super::natural_deduction::LoweringCache::default(),
         argument: &argument.name,
@@ -1399,7 +1577,7 @@ WTS $a > 0$"#,
         super::natural_deduction::validate_goal(&mut argument.root, &mut context, &mut run, None)
             .unwrap();
     assert!(outcome.validated);
-    assert!(!outcome.exported);
+    assert!(outcome.exported.is_none());
     assert!(!context.types.types.contains_key(&Variable::new("a")));
     assert!(context.facts().is_empty());
 }

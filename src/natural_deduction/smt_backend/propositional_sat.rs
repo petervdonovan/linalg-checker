@@ -164,6 +164,7 @@ impl<'a> SatQuery<'a> {
             interpreter,
             limits,
             SolverOptions::production(),
+            None,
         )
     }
     fn build_with_options(
@@ -172,6 +173,7 @@ impl<'a> SatQuery<'a> {
         interpreter: &impl FormulaInterpreter,
         sizing: impl Into<SearchSizing>,
         options: SolverOptions,
+        selected_assumptions: Option<&BTreeSet<AssumptionId>>,
     ) -> Result<Self, SearchError> {
         let SolverOptions {
             shortcuts,
@@ -198,10 +200,17 @@ impl<'a> SatQuery<'a> {
             codec.encode(&Expr::<()>::new(RawExpr::Variable(v.clone())))?;
         }
         let target_value = codec.encode_checked(checked.analyzed())?;
+        // Keep every dependency identity, including witnesses whose formulas are
+        // outside the focused query's discharging premises.
         let ambient: Vec<_> = context.assumptions.keys().copied().collect();
         let assumption_values = ambient
             .iter()
-            .map(|id| codec.encode_checked(context.assumptions[id].formula.analyzed()))
+            .map(|id| {
+                selected_assumptions
+                    .is_none_or(|selected| selected.contains(id))
+                    .then(|| codec.encode_checked(context.assumptions[id].formula.analyzed()))
+                    .transpose()
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut leaves = Vec::new();
         for (premise, derivation) in context_sources(context) {
@@ -222,7 +231,7 @@ impl<'a> SatQuery<'a> {
             .collect();
         let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
         let formulas = std::iter::once(&target_value)
-            .chain(&assumption_values)
+            .chain(assumption_values.iter().flatten())
             .chain(leaves.iter().map(|(_, value, _)| value));
         let operators = codec.sat_query_operators(
             formulas
@@ -283,7 +292,7 @@ impl<'a> SatQuery<'a> {
         let target = ground(&target_value)?;
         let mut assumptions = assumption_values
             .iter()
-            .map(ground)
+            .map(|value| value.as_ref().map(ground).transpose().map(Option::flatten))
             .collect::<Result<Vec<_>, _>>()?;
         let mut inputs = Vec::new();
         for (premise, v, dependencies) in leaves {
@@ -716,6 +725,17 @@ pub(crate) fn find_proof_with_sizing(
     sizing: SearchSizing,
     timings: &Timings,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
+    find_proof_with_assumptions(context, goal, interpreter, sizing, timings, None)
+}
+
+pub(crate) fn find_proof_with_assumptions(
+    context: &ProofContext,
+    goal: &Expr<()>,
+    interpreter: &impl FormulaInterpreter,
+    sizing: SearchSizing,
+    timings: &Timings,
+    selected_assumptions: Option<&BTreeSet<AssumptionId>>,
+) -> Result<(CheckedFormula, Derivation), SearchError> {
     find_proof_with_options(
         context,
         goal,
@@ -723,6 +743,7 @@ pub(crate) fn find_proof_with_sizing(
         sizing,
         timings,
         SolverOptions::production(),
+        selected_assumptions,
     )
 }
 
@@ -733,12 +754,20 @@ pub(super) fn find_proof_with_options(
     sizing: impl Into<SearchSizing>,
     timings: &Timings,
     options: SolverOptions,
+    selected_assumptions: Option<&BTreeSet<AssumptionId>>,
 ) -> Result<(CheckedFormula, Derivation), SearchError> {
     let _total = timings.scope("total_ms");
     let sizing = sizing.into();
     let query = {
         let _build = timings.scope("query_ms");
-        SatQuery::build_with_options(context, goal, interpreter, sizing, options)?
+        SatQuery::build_with_options(
+            context,
+            goal,
+            interpreter,
+            sizing,
+            options,
+            selected_assumptions,
+        )?
     };
     if matches!(sizing, SearchSizing::Adaptive(_)) {
         check_adaptive(&query, timings)?;

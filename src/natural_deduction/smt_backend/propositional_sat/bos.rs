@@ -416,6 +416,7 @@ mod tests {
                     bos: Bos::Off,
                     ..SolverOptions::production()
                 },
+                None,
             )
             .unwrap();
             query.solver.assert(query.rule(0, rule));

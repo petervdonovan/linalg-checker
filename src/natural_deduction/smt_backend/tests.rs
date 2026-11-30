@@ -1681,6 +1681,7 @@ fn proof_report(report: Report) {
                 search_limits,
                 &timing,
                 options,
+                None,
             )
         } else {
             find_proof(&c, &goal, &SurfaceInterpreter, search_limits, &timing)
@@ -1893,7 +1894,25 @@ fn inferred_dependencies_reuse_existing_witness_discharge_and_scope_policy() {
     child
         .open_witness(conclusion, vec![], derivations.remove(0))
         .unwrap();
-    let (_, d) = search(&child, &and(vec![atom("p"), witness]), 1, 3).unwrap();
+    let goal = and(vec![atom("p"), witness]);
+    let dependency = child.witnesses[0].assumption;
+    let selected = child
+        .assumptions
+        .keys()
+        .copied()
+        .filter(|id| *id != dependency)
+        .collect();
+    let (_, d) = find_proof_with_assumptions(
+        &child,
+        &goal,
+        &SurfaceInterpreter,
+        input_limits(&child, &goal, 1, 3).into(),
+        &Timings::default(),
+        Some(&selected),
+    )
+    .unwrap();
+    assert!(d.assumptions.contains(&dependency));
+    assert_eq!(replay(&child, &d.proof, &goal), d.assumptions);
     assert!(d.required_variables.contains(&Variable::new("a")));
     // Its witness parameter is still local; no export is made by finding a proof.
     assert_eq!(c.facts().len(), 2);

@@ -224,6 +224,15 @@ impl ProofContext {
         formula: CheckedFormula,
         alternatives: Vec<CheckedFormula>,
     ) -> Result<AssumptionId, ContextError> {
+        self.assume_with_fact(formula, alternatives)
+            .map(|(id, _)| id)
+    }
+
+    pub(crate) fn assume_with_fact(
+        &mut self,
+        formula: CheckedFormula,
+        alternatives: Vec<CheckedFormula>,
+    ) -> Result<(AssumptionId, FactId), ContextError> {
         self.validate_formula(&formula, &BTreeMap::new())?;
         for view in &alternatives {
             self.validate_formula(view, &BTreeMap::new())?;
@@ -240,8 +249,8 @@ impl ProofContext {
         );
         let mut d = Derivation::new(NaturalDeductionProof::Assumption { assumption: id });
         d.assumptions.insert(id);
-        self.record(formula, alternatives, vec![d])?;
-        Ok(id)
+        let fact = self.record(formula, alternatives, vec![d])?;
+        Ok((id, fact))
     }
     pub fn record_external(
         &mut self,

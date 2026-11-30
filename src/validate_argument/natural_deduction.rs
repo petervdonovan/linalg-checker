@@ -74,7 +74,7 @@ fn checked_alternatives(
 #[derive(Default)]
 pub(super) struct GoalOutcome {
     pub validated: bool,
-    pub exported: bool,
+    pub exported: Option<nd::FactId>,
 }
 
 fn error_check(validation: &mut StepValidationData, error: ModelFindingError) {
@@ -242,7 +242,11 @@ fn initialize_scope(
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        assumptions.insert(context.assume(checked, views).map_err(|e| e.to_string())?);
+        let source = context
+            .assume_with_fact(checked, views)
+            .map_err(|e| e.to_string())?;
+        assumptions.insert(source.0);
+        run.given_sources.push(source);
         if let Some(prepared) = prepared {
             run.lexical_expressions.push(given.clone());
             run.givens.push((*prepared).clone());
@@ -262,11 +266,11 @@ fn initialize_scope(
         run.lexical_expressions.push(bound.clone());
         run.givens.push(prepared);
         let checked = context.check(&bound).map_err(|e| e.to_string())?;
-        assumptions.insert(
-            context
-                .assume(checked, Vec::new())
-                .map_err(|e| e.to_string())?,
-        );
+        let source = context
+            .assume_with_fact(checked, Vec::new())
+            .map_err(|e| e.to_string())?;
+        assumptions.insert(source.0);
+        run.given_sources.push(source);
     }
     Ok((introduced, assumptions))
 }
@@ -297,6 +301,7 @@ fn validate_goal_inner(
         return validate_induction(goal, parent, run);
     }
     let scope_len = run.givens.len();
+    let source_len = run.given_sources.len();
     let mut context = parent.clone();
     let initialized = initialize_scope(goal, &mut context, run, forced);
     let result = (|| {
@@ -315,23 +320,29 @@ fn validate_goal_inner(
             return Ok(GoalOutcome::default());
         }
         goal.validation.givens_feasible = true;
+        let mut previous = None;
         for (index, item) in goal.steps.iter_mut().enumerate() {
-            run.at_step(index, |run| match item {
-                ArgumentItem::Sentence(step) => validate_step(step, &mut context, run),
+            previous = run.at_step(index, |run| match item {
+                ArgumentItem::Sentence(step) => validate_step(step, &mut context, run, previous),
                 ArgumentItem::Goal(child) => {
-                    validate_goal(child, &mut context, run, None).map(|_| ())
+                    validate_goal(child, &mut context, run, None).map(|outcome| outcome.exported)
                 }
             })?;
         }
-        let conclusion_fact =
-            validate_claim(&goal.conclusion, &mut goal.validation, &mut context, run)?;
+        let conclusion_fact = validate_claim(
+            &goal.conclusion,
+            &mut goal.validation,
+            &mut context,
+            run,
+            previous,
+        )?;
         let validated = conclusion_fact.is_some();
         // Export independent internal facts even when the requested conclusion failed.
         parent
             .import_delta(context.export_delta(parent).map_err(context_error)?)
             .map_err(context_error)?;
-        let exported = validated
-            && export_goal(
+        let exported = conclusion_fact.and_then(|id| {
+            export_goal(
                 goal,
                 &context,
                 parent,
@@ -339,8 +350,9 @@ fn validate_goal_inner(
                 &assumptions,
                 run,
                 scope_len,
-                conclusion_fact.expect("validated goal has an accepted fact"),
-            );
+                id,
+            )
+        });
         Ok(GoalOutcome {
             validated,
             exported,
@@ -348,6 +360,7 @@ fn validate_goal_inner(
     })();
     run.givens.truncate(scope_len);
     run.lexical_expressions.truncate(scope_len);
+    run.given_sources.truncate(source_len);
     result
 }
 
@@ -355,15 +368,16 @@ fn validate_step(
     step: &mut ArgumentStep,
     context: &mut nd::ProofContext,
     run: &mut ValidationRun<'_, '_>,
-) -> Result<(), ArgumentValidationError> {
-    let result = validate_claim(&step.sentence, &mut step.validation, context, run);
+    previous: Option<nd::FactId>,
+) -> Result<Option<nd::FactId>, ArgumentValidationError> {
+    let result = validate_claim(&step.sentence, &mut step.validation, context, run, previous);
     run.report_progress(
         false,
         &step.sentence,
         &step.validation,
         result.as_ref().err(),
     );
-    result.map(|_| ())
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,7 +390,7 @@ fn export_goal(
     run: &mut ValidationRun,
     scope_len: usize,
     conclusion_id: nd::FactId,
-) -> bool {
+) -> Option<nd::FactId> {
     let givens = discharged
         .iter()
         .map(|id| {
@@ -402,7 +416,7 @@ fn export_goal(
     let written = exported_goal_expression(introduced, &goal.givens, &goal.conclusion);
     let Ok(checked) = nd::CheckedFormula::from_interpreted(parent, &written, meaning.clone())
     else {
-        return false;
+        return None;
     };
     let mut proofs = Vec::new();
     for source in &fact.derivations {
@@ -429,7 +443,7 @@ fn export_goal(
         proofs.push(d);
     }
     if proofs.is_empty() {
-        return false;
+        return None;
     }
     if !contains_quantifier(&meaning)
         && let Ok(prepared) = run.lowering.lower(&context.types, &fact.formula)
@@ -439,7 +453,7 @@ fn export_goal(
             (*prepared).clone().under_givens(&run.givens[scope_len..]),
         );
     }
-    parent.record(checked, Vec::new(), proofs).is_ok()
+    parent.record(checked, Vec::new(), proofs).ok()
 }
 
 fn validate_induction(
@@ -486,9 +500,10 @@ fn validate_induction(
     let mut context = parent.clone();
     let mut base = false;
     let mut step = false;
+    let mut previous = None;
     for (index, item) in goal.steps.iter_mut().enumerate() {
-        run.at_step(index, |run| match item {
-            ArgumentItem::Sentence(step) => validate_step(step, &mut context, run),
+        previous = run.at_step(index, |run| match item {
+            ArgumentItem::Sentence(step) => validate_step(step, &mut context, run, previous),
             ArgumentItem::Goal(child) => {
                 let is_base = obligations.matches_base(child);
                 let is_step = obligations.matches_step(child);
@@ -498,9 +513,9 @@ fn validate_induction(
                     run,
                     is_step.then_some((&variable, start)),
                 )?;
-                base |= is_base && outcome.validated && outcome.exported;
-                step |= is_step && outcome.validated && outcome.exported;
-                Ok(())
+                base |= is_base && outcome.validated && outcome.exported.is_some();
+                step |= is_step && outcome.validated && outcome.exported.is_some();
+                Ok(outcome.exported)
             }
         })?;
     }
@@ -521,7 +536,7 @@ fn validate_induction(
         let checked = context
             .check(&statement)
             .map_err(ModelFindingError::from_type)?;
-        context
+        let fact = context
             .record_external_with_proof(
                 checked,
                 Vec::new(),
@@ -537,7 +552,11 @@ fn validate_induction(
             .map_err(context_error)?;
         return Ok(GoalOutcome {
             validated: true,
-            exported: parent.facts().iter().any(|f| f.expression == statement),
+            exported: parent
+                .facts()
+                .iter()
+                .any(|f| f.id() == fact)
+                .then_some(fact),
         });
     }
     goal.validation.checks.push(StepCheck::IncompleteSubgoals {
@@ -550,15 +569,21 @@ fn validate_induction(
         .collect(),
     });
     let scope_len = run.givens.len();
+    let source_len = run.given_sources.len();
     let mut schema = context.clone();
     let initialized = initialize_scope(goal, &mut schema, run, Some((&variable, start)));
-    let result = match initialized {
+    let result = (|| match initialized {
         Ok((introduced, assumptions)) => {
-            let conclusion_fact =
-                validate_claim(&goal.conclusion, &mut goal.validation, &mut schema, run)?;
+            let conclusion_fact = validate_claim(
+                &goal.conclusion,
+                &mut goal.validation,
+                &mut schema,
+                run,
+                previous,
+            )?;
             let validated = conclusion_fact.is_some();
-            let exported = validated
-                && export_goal(
+            let exported = conclusion_fact.and_then(|id| {
+                export_goal(
                     goal,
                     &schema,
                     parent,
@@ -566,23 +591,25 @@ fn validate_induction(
                     &assumptions,
                     run,
                     scope_len,
-                    conclusion_fact.expect("validated schema has an accepted fact"),
-                );
-            GoalOutcome {
+                    id,
+                )
+            });
+            Ok(GoalOutcome {
                 validated,
                 exported,
-            }
+            })
         }
         Err(message) => {
             goal.validation
                 .checks
                 .push(StepCheck::QuantifierInconclusive { message });
-            GoalOutcome::default()
+            Ok(GoalOutcome::default())
         }
-    };
+    })();
     run.givens.truncate(scope_len);
     run.lexical_expressions.truncate(scope_len);
-    Ok(result)
+    run.given_sources.truncate(source_len);
+    result
 }
 
 fn check_definedness(
@@ -644,6 +671,7 @@ pub(super) fn validate_claim(
     validation: &mut StepValidationData,
     context: &mut nd::ProofContext,
     run: &mut ValidationRun,
+    previous: Option<nd::FactId>,
 ) -> Result<Option<nd::FactId>, ArgumentValidationError> {
     let interpreter = LexicalInterpreter {
         givens: &run.givens,
@@ -758,23 +786,21 @@ pub(super) fn validate_claim(
     if proof.is_none()
         && let Some(sizing) = run.config.natural_deduction_smt
     {
-        match smt_proof::search(context, &checked, sizing, &run.timings) {
-            Ok(mut derivation) => {
-                if smt_proof::check(
-                    &checked,
-                    prepared.as_deref(),
-                    &mut derivation,
-                    context,
-                    &mut smt_validation,
-                    run,
-                ) {
-                    proof = Some(vec![derivation]);
-                    smt_proof_found = true;
-                } else {
-                    smt_failure = Some("Could not establish definedness for the SMT proof.".into());
-                }
+        let (result, validation) = smt_proof::prove(
+            context,
+            &checked,
+            prepared.as_deref(),
+            previous,
+            sizing,
+            run,
+        );
+        smt_validation = validation;
+        match result {
+            Ok(derivation) => {
+                proof = Some(vec![derivation]);
+                smt_proof_found = true;
             }
-            Err(error) => smt_failure = Some(format!("SMT proof search: {error}.")),
+            Err(error) => smt_failure = Some(error),
         }
     }
     if let Some(mut derivations) = proof {
@@ -858,7 +884,7 @@ pub(super) fn validate_claim(
                 });
                 false
             }
-            QuantifierKind::Forall => bounded_universal(&spec, validation, context, run)?,
+            QuantifierKind::Forall => bounded_universal(&spec, validation, context, run, previous)?,
         }
     } else if contains_quantifier(&meaning) {
         validation.checks.push(StepCheck::QuantifierInconclusive {
@@ -951,8 +977,10 @@ fn bounded_universal(
     validation: &mut StepValidationData,
     context: &nd::ProofContext,
     run: &mut ValidationRun,
+    previous: Option<nd::FactId>,
 ) -> Result<bool, ArgumentValidationError> {
     let len = run.givens.len();
+    let source_len = run.given_sources.len();
     let mut local = context.clone();
     local.enter_scope();
     for (v, t) in &spec.bindings {
@@ -975,7 +1003,10 @@ fn bounded_universal(
             }
             if !spec.is_binder_declaration(premise) {
                 let checked = local.check(premise).map_err(ModelFindingError::from_type)?;
-                local.assume(checked, Vec::new()).map_err(context_error)?;
+                let source = local
+                    .assume_with_fact(checked, Vec::new())
+                    .map_err(context_error)?;
+                run.given_sources.push(source);
             }
         }
         let (possible, _) = feasible(&local, run)?;
@@ -983,9 +1014,10 @@ fn bounded_universal(
             validation.checks.push(StepCheck::VacuousQuantifier);
             return Ok(false);
         }
-        validate_claim(&spec.body, validation, &mut local, run).map(|f| f.is_some())
+        validate_claim(&spec.body, validation, &mut local, run, previous).map(|f| f.is_some())
     })();
     run.givens.truncate(len);
     run.lexical_expressions.truncate(len);
+    run.given_sources.truncate(source_len);
     result
 }

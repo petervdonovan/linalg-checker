@@ -16,20 +16,90 @@ impl nd::FormulaInterpreter for CheckedConclusion<'_> {
     }
 }
 
-pub(super) fn search(
+pub(super) fn prove(
+    context: &nd::ProofContext,
+    conclusion: &nd::CheckedFormula,
+    prepared: Option<&PreparedExpression>,
+    previous: Option<nd::FactId>,
+    sizing: SearchSizing,
+    run: &mut ValidationRun,
+) -> (Result<nd::Derivation, String>, StepValidationData) {
+    let given_assumptions: BTreeSet<_> = run.given_sources.iter().map(|&(id, _)| id).collect();
+    let given_facts: BTreeSet<_> = run.given_sources.iter().map(|&(_, id)| id).collect();
+    let selected =
+        |fact: &nd::Fact| Some(fact.id()) == previous || given_facts.contains(&fact.id());
+    if given_assumptions.len() != context.assumptions().len()
+        || context.facts().iter().any(|fact| !selected(fact))
+    {
+        let mut focused = context.clone();
+        focused.facts.retain(selected);
+        let result = attempt(
+            &focused,
+            Some(&given_assumptions),
+            context,
+            conclusion,
+            prepared,
+            sizing,
+            run,
+        );
+        if result.0.is_ok() {
+            return result;
+        }
+    }
+    attempt(context, None, context, conclusion, prepared, sizing, run)
+}
+
+fn attempt(
+    search_context: &nd::ProofContext,
+    selected_assumptions: Option<&BTreeSet<nd::AssumptionId>>,
+    context: &nd::ProofContext,
+    conclusion: &nd::CheckedFormula,
+    prepared: Option<&PreparedExpression>,
+    sizing: SearchSizing,
+    run: &mut ValidationRun,
+) -> (Result<nd::Derivation, String>, StepValidationData) {
+    let mut validation = StepValidationData::default();
+    let result = search(
+        search_context,
+        conclusion,
+        sizing,
+        &run.timings,
+        selected_assumptions,
+    )
+    .map_err(|error| format!("SMT proof search: {error}."))
+    .and_then(|mut derivation| {
+        if check(
+            conclusion,
+            prepared,
+            &mut derivation,
+            context,
+            &mut validation,
+            run,
+        ) {
+            Ok(derivation)
+        } else {
+            Err("Could not establish definedness for the SMT proof.".into())
+        }
+    });
+    (result, validation)
+}
+
+fn search(
     context: &nd::ProofContext,
     conclusion: &nd::CheckedFormula,
     sizing: SearchSizing,
     timings: &Timings,
+    selected_assumptions: Option<&BTreeSet<nd::AssumptionId>>,
 ) -> Result<nd::Derivation, SearchError> {
     let search_timings = Timings::default();
     search_timings.set_enabled(timings.enabled());
-    let result = nd::smt_backend::find_proof_with_sizing(
+    let result = nd::smt_backend::find_proof_with_assumptions(
         context,
         conclusion.written(),
         &CheckedConclusion(conclusion),
         sizing,
         &search_timings,
+        selected_assumptions,
     );
     for (name, time) in search_timings.times() {
         let name = if name == "total_ms" {
