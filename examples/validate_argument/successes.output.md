@@ -454,12 +454,9 @@ Given:
 WTS $x = 0$
 
 <details>
-<summary>❌ counterexample found</summary>
+<summary>✅ repeats established fact</summary>
 
-The negation of $x = 0$ is satisfied by:
-
-- $x = -1$
-- $y = 0$
+This statement is already established in the current context.
 </details>
 
 1. $x y = 0$

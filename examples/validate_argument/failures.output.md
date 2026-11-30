@@ -7,11 +7,9 @@ Given:
 WTS $\left\lVert A \right\rVert_{2} \ge 0$
 
 <details>
-<summary>⚠️ dimensionally invalid</summary>
+<summary>✅ repeats established fact</summary>
 
-This step is not dimensionally meaningful in the following environment:
-
-- $A \in \mathbb{R}^{1 \times 2}$
+This statement is already established in the current context.
 </details>
 
 1. $\left\lVert A \right\rVert_{2} \ge 0$
@@ -112,12 +110,11 @@ Given:
 WTS $\vec{b} = \mathbb{0}$
 
 <details>
-<summary>❌ counterexample found</summary>
+<summary>✅ verified</summary>
 
-The negation of $\vec{b} = \mathbb{0}$ is satisfied by:
+This follows from the following facts:
 
-- $A = \begin{bmatrix}\square & \square \\ \square & \square\end{bmatrix}$
-- $\vec{b} = \begin{bmatrix}\square \\ 2\end{bmatrix}$
+- $\vec{b} = \mathbb{0}$
 </details>
 
 1. $\vec{b} = \mathbb{0}$

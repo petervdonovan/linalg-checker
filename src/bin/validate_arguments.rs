@@ -23,6 +23,7 @@ Options:
   --timings PATH           Write per-argument timing CSV to PATH
   -v, --verbose            Print proof step and goal results to stderr as they finish
   --parse-only             Report parse errors without running validation
+  --validated-premises-only  Only use earlier claims as premises if they validated
   --qf-ra                  Enable concrete-environment counterexample search
   --natural-deduction      Enable local natural deduction
   --natural-deduction-smt  Enable bounded SMT natural deduction proof search
@@ -74,9 +75,7 @@ fn parse_command() -> Result<Option<Command>, String> {
     let mut config = ValidationOptions {
         qf_ra: false,
         natural_deduction: false,
-        natural_deduction_smt: None,
-        smt_rules: ProofRuleSet::all(),
-        smt_axioms: Default::default(),
+        ..ValidationOptions::default()
     };
     while let Some(arg) = args.next() {
         if !positional_only {
@@ -118,6 +117,10 @@ fn parse_command() -> Result<Option<Command>, String> {
                 }
                 Some("--parse-only") => {
                     parse_only = true;
+                    continue;
+                }
+                Some("--validated-premises-only") => {
+                    config.validated_premises_only = true;
                     continue;
                 }
                 Some("--qf-ra") => {
@@ -181,6 +184,7 @@ fn parse_command() -> Result<Option<Command>, String> {
             || timings.is_some()
             || verbose
             || max_dimension.is_some()
+            || config.validated_premises_only
             || has_backend_flags
             || smt_headroom.is_some()
         {
@@ -215,7 +219,10 @@ fn parse_command() -> Result<Option<Command>, String> {
             config: if has_backend_flags {
                 config
             } else {
-                ValidationOptions::default()
+                ValidationOptions {
+                    validated_premises_only: config.validated_premises_only,
+                    ..ValidationOptions::default()
+                }
             },
         })
     };

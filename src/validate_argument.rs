@@ -260,6 +260,8 @@ impl Default for ValidationConfig {
 /// Backend selection with either fixed or adaptive SMT limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidationOptions {
+    /// Require a successful check before a written claim can serve as a premise.
+    pub validated_premises_only: bool,
     pub qf_ra: bool,
     pub natural_deduction: bool,
     pub natural_deduction_smt: Option<SearchSizing>,
@@ -271,6 +273,7 @@ pub struct ValidationOptions {
 impl From<ValidationConfig> for ValidationOptions {
     fn from(config: ValidationConfig) -> Self {
         Self {
+            validated_premises_only: false,
             smt_rules: ProofRuleSet::all(),
             smt_axioms: SmtAxiomSet::default(),
             qf_ra: config.qf_ra,
@@ -337,7 +340,8 @@ impl Argument {
         self.validate_with_options(max_dimension, timings, config.into(), None)
     }
 
-    fn validate_with_options<'a, 'observer>(
+    /// Validate one argument with the selected backends and premise policy.
+    pub fn validate_with_options<'a, 'observer>(
         &'a mut self,
         max_dimension: u64,
         timings: &Timings,

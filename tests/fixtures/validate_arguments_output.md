@@ -367,12 +367,12 @@ WTS $0 = 0$
 
 Supporting facts:
 
-- $\forall y \in \mathbb{R}, y = y$
+- $\forall y \in \mathbb{R}, y = 0$
 
 Proof tree:
 
 $$
-\dfrac{\forall y \in \mathbb{R}, y = y}{0 = 0}\;(\forall E)
+\dfrac{\forall y \in \mathbb{R}, y = 0}{0 = 0}\;(\forall E)
 $$
 </details>
 
@@ -1294,22 +1294,9 @@ $$
 WTS $\exists x > 0, x = x$
 
 <details>
-<summary>✅ witness found</summary>
+<summary>Inconclusive</summary>
 
-Witness:
-
-- $x = 1$
-
-Matched facts:
-
-- $1 > 0$
-- $1 = 1$
-
-Proof tree:
-
-$$
-\dfrac{1 > 0 \qquad 1 = 1}{\exists x > 0, x = x}\;(\exists I)
-$$
+no common syntactic witness was established
 </details>
 
 1. WTS $0 = 1$
@@ -1339,11 +1326,9 @@ $$
 2. $0 = 1$
 
    <details>
-   <summary>❌ counterexample found</summary>
+   <summary>✅ repeats established fact</summary>
 
-   The negation of $0 = 1$ is satisfied by:
-
-
+   This statement is already established in the current context.
    </details>
 
 # Explicit implication introduction exports a discharged fact
@@ -1530,11 +1515,9 @@ $$
 WTS $\forall t \in \mathbb{R}, t > 0$
 
 <details>
-<summary>❌ counterexample found</summary>
+<summary>✅ repeats established fact</summary>
 
-The negation of $\forall t \in \mathbb{R}, t > 0$ is satisfied by:
-
-- $t = 0$
+This statement is already established in the current context.
 </details>
 
 1. Given:
@@ -1579,19 +1562,27 @@ Given:
 WTS $\forall t \in \mathbb{R}, t > 0$
 
 <details>
-<summary>❌ counterexample found</summary>
+<summary>✅ repeats established fact</summary>
 
-The negation of $\forall t \in \mathbb{R}, t > 0$ is satisfied by:
-
-- $t = 0$
+This statement is already established in the current context.
 </details>
 
 1. WTS $a > 0$
 
    <details>
-   <summary>✅ repeats established fact</summary>
+   <summary>✅ verified by universal elimination</summary>
 
-   This statement is already established in the current context.
+   - $t = a$
+
+   Supporting facts:
+
+   - $\forall t \in \mathbb{R}, t > 0$
+
+   Proof tree:
+
+   $$
+   \dfrac{\forall t \in \mathbb{R}, t > 0}{a > 0}\;(\forall E)
+   $$
    </details>
 
    1. $a > 0$

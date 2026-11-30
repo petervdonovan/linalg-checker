@@ -1,5 +1,5 @@
 //! Symbolic, statement-ordered validation. Concrete solvers are local to fallback
-//! checks; only the aggregate result can add a formula to the shared context.
+//! checks. Each written claim is checked before it becomes a premise.
 use super::*;
 use crate::natural_deduction as nd;
 use crate::type_resolver::MaybeTyped;
@@ -72,9 +72,9 @@ fn checked_alternatives(
 }
 
 #[derive(Default)]
-pub(super) struct GoalOutcome {
+pub(super) struct ClaimOutcome {
     pub validated: bool,
-    pub exported: Option<nd::FactId>,
+    pub fact: Option<nd::FactId>,
 }
 
 fn error_check(validation: &mut StepValidationData, error: ModelFindingError) {
@@ -280,7 +280,7 @@ pub(super) fn validate_goal(
     parent: &mut nd::ProofContext,
     run: &mut ValidationRun,
     forced: Option<(&Variable, u64)>,
-) -> Result<GoalOutcome, ArgumentValidationError> {
+) -> Result<ClaimOutcome, ArgumentValidationError> {
     let result = validate_goal_inner(goal, parent, run, forced);
     run.report_progress(
         true,
@@ -296,7 +296,7 @@ fn validate_goal_inner(
     parent: &mut nd::ProofContext,
     run: &mut ValidationRun<'_, '_>,
     forced: Option<(&Variable, u64)>,
-) -> Result<GoalOutcome, ArgumentValidationError> {
+) -> Result<ClaimOutcome, ArgumentValidationError> {
     if goal.tactic.is_some() {
         return validate_induction(goal, parent, run);
     }
@@ -311,13 +311,13 @@ fn validate_goal_inner(
                 goal.validation
                     .checks
                     .push(StepCheck::QuantifierInconclusive { message });
-                return Ok(GoalOutcome::default());
+                return Ok(ClaimOutcome::default());
             }
         };
         let (possible, exhaustive) = feasible(&context, run)?;
         if !possible {
             record_inconsistent_givens(goal, exhaustive, run.max_dimension);
-            return Ok(GoalOutcome::default());
+            return Ok(ClaimOutcome::default());
         }
         goal.validation.givens_feasible = true;
         let mut previous = None;
@@ -325,23 +325,22 @@ fn validate_goal_inner(
             previous = run.at_step(index, |run| match item {
                 ArgumentItem::Sentence(step) => validate_step(step, &mut context, run, previous),
                 ArgumentItem::Goal(child) => {
-                    validate_goal(child, &mut context, run, None).map(|outcome| outcome.exported)
+                    validate_goal(child, &mut context, run, None).map(|outcome| outcome.fact)
                 }
             })?;
         }
-        let conclusion_fact = validate_claim(
+        let conclusion = validate_claim(
             &goal.conclusion,
             &mut goal.validation,
             &mut context,
             run,
             previous,
         )?;
-        let validated = conclusion_fact.is_some();
         // Export independent internal facts even when the requested conclusion failed.
         parent
             .import_delta(context.export_delta(parent).map_err(context_error)?)
             .map_err(context_error)?;
-        let exported = conclusion_fact.and_then(|id| {
+        let exported = conclusion.fact.and_then(|id| {
             export_goal(
                 goal,
                 &context,
@@ -353,9 +352,9 @@ fn validate_goal_inner(
                 id,
             )
         });
-        Ok(GoalOutcome {
-            validated,
-            exported,
+        Ok(ClaimOutcome {
+            validated: conclusion.validated,
+            fact: exported,
         })
     })();
     run.givens.truncate(scope_len);
@@ -377,7 +376,7 @@ fn validate_step(
         &step.validation,
         result.as_ref().err(),
     );
-    result
+    result.map(|outcome| outcome.fact)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -460,7 +459,7 @@ fn validate_induction(
     goal: &mut Goal,
     parent: &mut nd::ProofContext,
     run: &mut ValidationRun,
-) -> Result<GoalOutcome, ArgumentValidationError> {
+) -> Result<ClaimOutcome, ArgumentValidationError> {
     let Tactic::Induction { variable } = goal.tactic.as_ref().unwrap();
     let variable = variable.clone();
     if parent.types.types.contains_key(&variable)
@@ -473,7 +472,7 @@ fn validate_induction(
                 variable.z3_name()
             ),
         });
-        return Ok(GoalOutcome::default());
+        return Ok(ClaimOutcome::default());
     }
     let Some(start) = infer_induction_start(
         goal,
@@ -492,7 +491,7 @@ fn validate_induction(
                 run.max_dimension
             ),
         });
-        return Ok(GoalOutcome::default());
+        return Ok(ClaimOutcome::default());
     };
     // The induction goal's givens are a schema, not assumptions from which to
     // prove that same schema. Base/step scopes instantiate and type it themselves.
@@ -513,9 +512,9 @@ fn validate_induction(
                     run,
                     is_step.then_some((&variable, start)),
                 )?;
-                base |= is_base && outcome.validated && outcome.exported.is_some();
-                step |= is_step && outcome.validated && outcome.exported.is_some();
-                Ok(outcome.exported)
+                base |= is_base && outcome.validated && outcome.fact.is_some();
+                step |= is_step && outcome.validated && outcome.fact.is_some();
+                Ok(outcome.fact)
             }
         })?;
     }
@@ -550,9 +549,9 @@ fn validate_induction(
         parent
             .import_delta(context.export_delta(parent).map_err(context_error)?)
             .map_err(context_error)?;
-        return Ok(GoalOutcome {
+        return Ok(ClaimOutcome {
             validated: true,
-            exported: parent
+            fact: parent
                 .facts()
                 .iter()
                 .any(|f| f.id() == fact)
@@ -574,15 +573,14 @@ fn validate_induction(
     let initialized = initialize_scope(goal, &mut schema, run, Some((&variable, start)));
     let result = (|| match initialized {
         Ok((introduced, assumptions)) => {
-            let conclusion_fact = validate_claim(
+            let conclusion = validate_claim(
                 &goal.conclusion,
                 &mut goal.validation,
                 &mut schema,
                 run,
                 previous,
             )?;
-            let validated = conclusion_fact.is_some();
-            let exported = conclusion_fact.and_then(|id| {
+            let exported = conclusion.fact.and_then(|id| {
                 export_goal(
                     goal,
                     &schema,
@@ -594,16 +592,16 @@ fn validate_induction(
                     id,
                 )
             });
-            Ok(GoalOutcome {
-                validated,
-                exported,
+            Ok(ClaimOutcome {
+                validated: conclusion.validated,
+                fact: exported,
             })
         }
         Err(message) => {
             goal.validation
                 .checks
                 .push(StepCheck::QuantifierInconclusive { message });
-            Ok(GoalOutcome::default())
+            Ok(ClaimOutcome::default())
         }
     })();
     run.givens.truncate(scope_len);
@@ -666,13 +664,13 @@ fn check_definedness(
     Ok(true)
 }
 
-pub(super) fn validate_claim(
+fn validate_claim(
     sentence: &Expr<()>,
     validation: &mut StepValidationData,
     context: &mut nd::ProofContext,
     run: &mut ValidationRun,
     previous: Option<nd::FactId>,
-) -> Result<Option<nd::FactId>, ArgumentValidationError> {
+) -> Result<ClaimOutcome, ArgumentValidationError> {
     let interpreter = LexicalInterpreter {
         givens: &run.givens,
         max_dimension: run.max_dimension,
@@ -703,7 +701,7 @@ pub(super) fn validate_claim(
         } else {
             error_check(validation, ModelFindingError::from_type(error));
         }
-        return Ok(None);
+        return Ok(ClaimOutcome::default());
     };
     let mut checking_scope = std::borrow::Cow::Borrowed(&*context);
     let mut proof = match result {
@@ -730,7 +728,7 @@ pub(super) fn validate_claim(
             Ok(p) => Some(p),
             Err(error) => {
                 error_check(validation, ModelFindingError::from_type(error));
-                return Ok(None);
+                return Ok(ClaimOutcome::default());
             }
         }
     } else {
@@ -744,8 +742,21 @@ pub(super) fn validate_claim(
         Ok(v) => v.unwrap_or_default(),
         Err(error) => {
             error_check(validation, ModelFindingError::from_type(error));
-            return Ok(None);
+            return Ok(ClaimOutcome::default());
         }
+    };
+    let validated_premises_only = run.config.validated_premises_only;
+    let record_external = |context: &mut nd::ProofContext, checked, views, validated: bool| {
+        let fact = if validated || !validated_premises_only {
+            Some(
+                context
+                    .record_external(checked, views)
+                    .map_err(context_error)?,
+            )
+        } else {
+            None
+        };
+        Ok(ClaimOutcome { validated, fact })
     };
     if proof.is_none() && run.config.natural_deduction {
         for view in &views {
@@ -826,7 +837,7 @@ pub(super) fn validate_claim(
                     .lower(&checking_scope.types, &term_checked)
                     .map_err(ModelFindingError::from_type)?;
                 if !check_definedness(&term_prepared, &checking_scope, validation, run)? {
-                    return Ok(None);
+                    return record_external(context, checked, views, false);
                 }
             }
         }
@@ -835,7 +846,7 @@ pub(super) fn validate_claim(
             && let Some(p) = &prepared
             && !check_definedness(p, &checking_scope, validation, run)?
         {
-            return Ok(None);
+            return record_external(context, checked, views, false);
         }
         validation.environments_exhaustive = true;
         validation.checks.push(StepCheck::NaturalDeduction {
@@ -856,7 +867,10 @@ pub(super) fn validate_claim(
             context.record(checked, views, derivations)
         }
         .map_err(context_error)?;
-        return Ok(Some(id));
+        return Ok(ClaimOutcome {
+            validated: true,
+            fact: Some(id),
+        });
     }
     drop(checking_scope);
     if !run.config.qf_ra {
@@ -870,7 +884,7 @@ pub(super) fn validate_claim(
                 }
             }),
         });
-        return Ok(None);
+        return record_external(context, checked, views, false);
     }
     let accepted = if let Ok(spec) = QuantifierSpec::from_analyzed(checked.analyzed()) {
         if !spec.questionable.is_empty() {
@@ -895,21 +909,21 @@ pub(super) fn validate_claim(
     } else {
         bounded_ordinary(&meaning, validation, context, run)?
     };
+    // Concrete preparation can fail after the symbolic formula was checked.
+    if validation
+        .checks
+        .iter()
+        .any(|check| matches!(check, StepCheck::Error { .. }))
+    {
+        return Ok(ClaimOutcome::default());
+    }
     if accepted
         && let Some(p) = &prepared
         && !check_definedness(p, context, validation, run)?
     {
-        return Ok(None);
+        return record_external(context, checked, views, false);
     }
-    if accepted {
-        Ok(Some(
-            context
-                .record_external(checked, views)
-                .map_err(context_error)?,
-        ))
-    } else {
-        Ok(None)
-    }
+    record_external(context, checked, views, accepted)
 }
 
 fn bounded_ordinary(
@@ -1015,7 +1029,8 @@ fn bounded_universal(
             validation.checks.push(StepCheck::VacuousQuantifier);
             return Ok(false);
         }
-        validate_claim(&spec.body, validation, &mut local, run, previous).map(|f| f.is_some())
+        validate_claim(&spec.body, validation, &mut local, run, previous)
+            .map(|outcome| outcome.validated)
     })();
     run.givens.truncate(len);
     run.lexical_expressions.truncate(len);

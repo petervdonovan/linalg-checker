@@ -93,6 +93,68 @@ fn default_validation_matches_the_fixture() {
 }
 
 #[test]
+fn premise_policy_applies_to_sentences_and_scoped_subgoals() {
+    let dir = Workspace::new();
+    let output = dir.path("report.md");
+    let input = dir.input(
+        r"# Sentence
+
+Given:
+
+- $x \in \mathbb{R}$
+
+WTS $x = 0$
+
+1. $x = 0$
+
+# Subgoal
+
+Given:
+
+- $x \in \mathbb{R}$
+
+WTS $x > 0 \implies x = 1$
+
+1. Given:
+
+   - $x > 0$
+
+   WTS $x = 1$
+",
+    );
+    for backend in [None, Some("--qf-ra")] {
+        for strict in [false, true] {
+            let mut options = vec!["--verbose"];
+            options.extend(backend);
+            if strict {
+                options.push("--validated-premises-only");
+            }
+            let run = validate(&input, &output, &options);
+            let log = status(&run, 0);
+            assert!(
+                log.contains("Sentence | step 1 | $x = 0$ | counterexample found"),
+                "{log}"
+            );
+            assert!(
+                log.contains("Subgoal | goal 1 | $x = 1$ | counterexample found"),
+                "{log}"
+            );
+            let roots: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("root goal"))
+                .collect();
+            assert_eq!(roots.len(), 2);
+            let expected = if strict {
+                "counterexample found"
+            } else {
+                "verified"
+            };
+            assert!(roots.iter().all(|line| line.ends_with(expected)), "{log}");
+        }
+    }
+}
+
+#[test]
 fn adaptive_smt_search_accepts_zero_headroom() {
     let dir = Workspace::new();
     let input = dir.input("# Reflexivity\n\nWTS $1 = 1$\n\n1. $1 = 0$\n");
@@ -109,7 +171,10 @@ fn adaptive_smt_search_accepts_zero_headroom() {
         let run = validate(&input, &output, options);
         assert!(status(&run, 0).is_empty());
         let rendered = fs::read_to_string(&output).unwrap();
-        assert!(rendered.contains(r"\mathrm{rfl}"), "{rendered}");
+        assert!(
+            rendered.contains("<summary>✅ verified</summary>"),
+            "{rendered}"
+        );
         let first = rendered.find("No proof within 2 slots").unwrap();
         let second = rendered.find("No proof within 3 slots").unwrap();
         assert!(first < second, "{rendered}");
@@ -185,6 +250,7 @@ fn validation_options_reject_conflicts_and_parse_errors_preserve_outputs() {
     let timing_path = timing.to_str().unwrap();
     for flags in [
         &["--verbose"][..],
+        &["--validated-premises-only"][..],
         &["--timings", timing_path][..],
         &["--smt-headroom", "0"][..],
     ] {

@@ -155,11 +155,11 @@ WTS $x - x = 0$
 }
 
 #[test]
-fn a_failed_step_clears_the_focused_smt_premise() {
+fn focused_smt_reuses_a_failed_previous_step() {
     let argument = validate_focused_smt(
         r"# Failed previous step
 
-WTS $1 = 1$
+WTS $1 = 0$
 
 1. $4 = 4$
 2. $1 = 0$",
@@ -174,7 +174,10 @@ WTS $1 = 1$
     assert!(argument.root.validation.checks.iter().any(|check| matches!(
         check,
         StepCheck::NaturalDeduction {
-            proof: NdProof::EqualityReflexivity,
+            proof: NdProof::Reuse {
+                kind: ReuseKind::Literal,
+                ..
+            },
             ..
         }
     )));
@@ -424,6 +427,26 @@ WTS $n = n$ by induction on $n$"#,
             .to_string()
             .contains("valid claim, incomplete subgoals")
     );
+}
+
+#[test]
+fn an_unvalidated_induction_step_leaves_its_obligation_open() {
+    let mut argument = Argument::parse_str(
+        r"# Failed induction step
+
+WTS $n = 0$ by induction on $n$
+
+1. WTS $0 = 0$
+2. Given:
+
+   - $n = 0$
+
+   WTS $n + 1 = 0$",
+    );
+    argument.validate(2, &Timings::default()).unwrap();
+    assert!(argument.root.validation.checks.iter().any(|check| matches!(
+        check, StepCheck::IncompleteSubgoals { expected } if expected.len() == 1
+    )));
 }
 
 #[test]
@@ -1371,7 +1394,17 @@ WTS $\exists x > 0, x = x$
 
    2. $1 = 1$"#,
     );
-    argument.validate(2, &Timings::default()).unwrap();
+    argument
+        .validate_with_options(
+            2,
+            &Timings::default(),
+            super::ValidationOptions {
+                validated_premises_only: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     assert!(argument.root.validation.checks.iter().any(|c| matches!(
         c,
         StepCheck::NaturalDeduction {
@@ -1515,7 +1548,17 @@ WTS $0 = 1$
 1. $n = 0$
 2. $n = 0$"#,
     );
-    argument.validate(2, &Timings::default()).unwrap();
+    argument
+        .validate_with_options(
+            2,
+            &Timings::default(),
+            super::ValidationOptions {
+                validated_premises_only: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     for i in 0..2 {
         assert!(
             sentence(&argument, i)
@@ -1548,17 +1591,12 @@ WTS $0 = 1$
     );
 }
 
-#[test]
-fn a_goal_witness_opening_is_valid_locally_but_is_not_exported() {
-    let mut argument = Argument::parse_str(
-        r#"# Local witness
-
-Given:
-
-- $\exists x \in \mathbb{R}, x > 0$
-
-WTS $a > 0$"#,
-    );
+fn validate_root_in_context(
+    argument: &mut Argument,
+) -> (
+    crate::natural_deduction::ProofContext,
+    super::natural_deduction::ClaimOutcome,
+) {
     let mut context = crate::natural_deduction::ProofContext::default();
     let mut run = super::ValidationRun {
         config: Default::default(),
@@ -1576,8 +1614,43 @@ WTS $a > 0$"#,
     let outcome =
         super::natural_deduction::validate_goal(&mut argument.root, &mut context, &mut run, None)
             .unwrap();
+    (context, outcome)
+}
+
+#[test]
+fn a_failed_quantified_body_can_supply_a_fact_without_validating_the_universal() {
+    let mut argument = Argument::parse_str(
+        r"# Universal
+
+WTS $\forall x \in \mathbb{R}, x = 0$",
+    );
+    let (_, outcome) = validate_root_in_context(&mut argument);
+    assert!(!outcome.validated);
+    assert!(outcome.fact.is_some());
+    assert!(
+        argument
+            .root
+            .validation
+            .checks
+            .iter()
+            .any(|check| matches!(check, StepCheck::Counterexample { .. }))
+    );
+}
+
+#[test]
+fn a_goal_witness_opening_is_valid_locally_but_is_not_exported() {
+    let mut argument = Argument::parse_str(
+        r#"# Local witness
+
+Given:
+
+- $\exists x \in \mathbb{R}, x > 0$
+
+WTS $a > 0$"#,
+    );
+    let (context, outcome) = validate_root_in_context(&mut argument);
     assert!(outcome.validated);
-    assert!(outcome.exported.is_none());
+    assert!(outcome.fact.is_none());
     assert!(!context.types.types.contains_key(&Variable::new("a")));
     assert!(context.facts().is_empty());
 }

@@ -80,10 +80,7 @@ fn validates_arguments_naturaldeductionsmt_matching_committed_markdown() {
     };
     assert!(reflexivity.error.is_none());
     assert!(chain.error.is_none());
-    assert!(matches!(
-        deduction(&reflexivity.root.validation),
-        NdProof::EqualityReflexivity
-    ));
+    assert!(is_verified(&reflexivity.root.validation), "{reflexivity}");
     assert!(matches!(
         deduction(&chain.root.validation),
         NdProof::ImplicationElimination {
@@ -441,13 +438,20 @@ fn validates_determinant_of_a_diagonal_sequence() {
 }
 
 fn validate_fixture(name: &str) -> linalg_sandbox::validate_argument::Argument {
+    validate_fixture_with_options(name, Default::default())
+}
+
+fn validate_fixture_with_options(
+    name: &str,
+    options: linalg_sandbox::validate_argument::ValidationOptions,
+) -> linalg_sandbox::validate_argument::Argument {
     let mut argument = Arguments::parse_str(INPUT)
         .0
         .into_iter()
         .find(|argument| argument.name == name)
         .expect("missing natural-deduction fixture");
     argument
-        .validate(MAX_DIMENSION, &linalg_sandbox::timing::Timings::default())
+        .validate_with_options(MAX_DIMENSION, &Timings::default(), options, None)
         .unwrap();
     assert!(argument.error.is_none());
     argument
@@ -554,7 +558,13 @@ fn independent_descendants_cross_multiple_scope_boundaries() {
 
 #[test]
 fn failed_goals_export_successful_descendants_without_admitting_the_failed_claim() {
-    let argument = validate_fixture("Independent facts survive a failed goal");
+    let argument = validate_fixture_with_options(
+        "Independent facts survive a failed goal",
+        linalg_sandbox::validate_argument::ValidationOptions {
+            validated_premises_only: true,
+            ..Default::default()
+        },
+    );
     let failed = child(&argument.root, 0);
     assert_counterexample(&failed.validation);
     assert_descendant_witness(&argument.root.validation, failed);
@@ -655,7 +665,10 @@ fn universal_introduction_cannot_discharge_a_remaining_restriction() {
     assert!(is_verified(&block.validation));
     assert_counterexample(&sentence(block, 0).validation);
     assert_counterexample(&sentence(&argument.root, 1).validation);
-    assert_counterexample(&argument.root.validation);
+    assert!(matches!(
+        deduction(&argument.root.validation),
+        NdProof::Reuse { .. }
+    ));
 }
 
 #[test]
@@ -668,7 +681,10 @@ fn witnesses_remain_local_and_are_not_arbitrary_parameters() {
     assert!(is_verified(&block.validation));
     assert_counterexample(&sentence(block, 1).validation);
     assert_undefined_a(&sentence(&argument.root, 1).validation);
-    assert_counterexample(&argument.root.validation);
+    assert!(matches!(
+        deduction(&argument.root.validation),
+        NdProof::Reuse { .. }
+    ));
 }
 
 #[test]

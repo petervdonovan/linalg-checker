@@ -11,10 +11,14 @@ WTS $x = x$
 
 
 
+Supporting facts:
+
+- $x = 0$
+
 Proof tree:
 
 $$
-\dfrac{}{x = x}\;(\mathrm{rfl})
+\dfrac{\dfrac{x = 0}{0 = x}\;(\mathrm{symm}) \qquad \dfrac{x = 0 \qquad x = 0}{0 = 0}\;(\mathrm{subst})}{x = x}\;(\mathrm{subst})
 $$
 </details>
 

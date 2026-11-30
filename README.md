@@ -12,6 +12,11 @@ cargo run --bin validate_arguments -- input.md --output output.md --timings timi
 cargo run --bin validate_arguments -- input.md --parse-only
 ```
 
+Each step is checked against the preceding claims. Later steps can use a claim
+even when its check found a counterexample or was inconclusive. A completed
+subgoal contributes its statement under its givens. Pass
+`--validated-premises-only` to require a successful check before using a claim.
+
 Validation requires an output path and defaults to QF_RA and local natural
 deduction. Pass any combination of `--qf-ra`, `--natural-deduction`, and
 `--natural-deduction-smt` to run exactly those backends. Select `--natural-deduction-smt-rewrite` in
