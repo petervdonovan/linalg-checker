@@ -16,9 +16,10 @@ use crate::{
     preprocessing::PreparedExpression,
     preprocessing::prepare_expression,
     type_resolver::{
-        MaybeTyped, OperatorTypeRules, SymbolicTypeEnvironment, TypeError, TypeResolver,
-        TypedMetadata, add_type, block_dimensions, multiply_type, require_numeric_scalar,
-        same_type_structure, scalar_lub,
+        MaybeTyped, OperatorTypeRules, SymbolicTypeEnvironment, TypeError, TypeLookup,
+        TypeResolver, TypedMetadata, add_type, block_dimensions, contains_numeric_subscript,
+        multiply_type, require_numeric_scalar, resolve_numeric_subscripts, same_type_structure,
+        scalar_lub,
     },
     visit::{self, Visit},
     visit_mut::VisitContext,
@@ -28,32 +29,64 @@ use crate::{
 pub fn infer_symbolic_type_environment(
     assumptions: &[Expr<()>],
 ) -> Result<SymbolicTypeEnvironment, ShapeError> {
-    let specification = collect_environment_specification(assumptions)?;
+    infer_declaration_types(&SymbolicTypeEnvironment::default(), assumptions)
+        .map(|(types, _)| types)
+}
+
+pub(crate) fn infer_declaration_types(
+    parent: &dyn TypeLookup,
+    assumptions: &[Expr<()>],
+) -> Result<(SymbolicTypeEnvironment, Vec<Expr<()>>), ShapeError> {
+    let mut rewritten_bases = BTreeSet::new();
+    let resolved = if assumptions.iter().any(contains_numeric_subscript) {
+        let evidence = declaration_type_evidence(assumptions, parent, true)?.1;
+        let lookup = |variable: &Variable| {
+            evidence
+                .get(variable)
+                .cloned()
+                .or_else(|| parent.type_of(variable))
+        };
+        assumptions
+            .iter()
+            .map(|assumption| {
+                let (resolved, bases) =
+                    resolve_numeric_subscripts(&lookup, assumption, VisitContext::positive())
+                        .map_err(type_error_to_shape_error)?;
+                rewritten_bases.extend(bases);
+                Ok(resolved)
+            })
+            .collect::<Result<Vec<_>, ShapeError>>()?
+    } else {
+        assumptions.to_vec()
+    };
+    let types = infer_resolved_symbolic_type_environment(&resolved, parent)?;
+    if let Some(base) = rewritten_bases
+        .iter()
+        .find(|base| matches!(types.type_of(base), Some(TypeExpr::Seq(..))))
+    {
+        return Err(ShapeError::InvalidTyping(format!(
+            "numeric subscripts of {} were resolved as labels before its sequence type could be established",
+            base.z3_name(),
+        )));
+    }
+    Ok((types, resolved))
+}
+
+pub(crate) fn infer_resolved_symbolic_type_environment(
+    assumptions: &[Expr<()>],
+    parent: &dyn TypeLookup,
+) -> Result<SymbolicTypeEnvironment, ShapeError> {
+    let (specification, mut types) = declaration_type_evidence(assumptions, parent, false)?;
     let user_names = specification
         .variables
         .iter()
         .map(variable_z3_name)
         .collect::<BTreeSet<_>>();
-    let mut types = HashMap::new();
-    for variable in &specification.variables {
-        let ty = if specification.dimension_variables.contains(variable) {
-            Some(TypeExpr::Nat)
-        } else {
-            specification
-                .explicit_types
-                .get(variable)
-                .and_then(|types| types.first())
-                .cloned()
-        };
-        if let Some(ty) = ty {
-            types.insert(variable.clone(), ty);
-        }
-    }
-
-    infer_types_from_equalities(assumptions, &mut types)?;
-
     let mut generated_dimensions = BTreeSet::new();
     for variable in specification.variables {
+        if parent.type_of(&variable).is_some() {
+            continue;
+        }
         types.entry(variable.clone()).or_insert_with(|| {
             let ty = guessed_type_expr(&variable);
             collect_type_dimension_variables(&ty, &mut generated_dimensions);
@@ -72,20 +105,62 @@ pub fn infer_symbolic_type_environment(
     Ok(SymbolicTypeEnvironment { types })
 }
 
+fn declaration_type_evidence(
+    assumptions: &[Expr<()>],
+    parent: &dyn TypeLookup,
+    collecting_sequence_evidence: bool,
+) -> Result<(EnvironmentSpecification, HashMap<Variable, TypeExpr<()>>), ShapeError> {
+    let specification =
+        collect_environment_specification(assumptions, collecting_sequence_evidence)?;
+    let mut types = HashMap::new();
+    for variable in &specification.variables {
+        if parent.type_of(variable).is_some() {
+            continue;
+        }
+        let ty = if specification.dimension_variables.contains(variable) {
+            Some(TypeExpr::Nat)
+        } else {
+            specification.explicit_types.get(variable).cloned()
+        };
+        if let Some(ty) = ty {
+            types.insert(variable.clone(), ty);
+        }
+    }
+    infer_types_from_equalities(
+        assumptions,
+        parent,
+        &mut types,
+        collecting_sequence_evidence,
+    )?;
+    Ok((specification, types))
+}
+
 fn infer_types_from_equalities(
     assumptions: &[Expr<()>],
+    parent: &dyn TypeLookup,
     types: &mut HashMap<Variable, TypeExpr<()>>,
+    collecting_sequence_evidence: bool,
 ) -> Result<(), ShapeError> {
     loop {
-        let lookup = SymbolicTypeEnvironment {
-            types: types.clone(),
+        let lookup = |variable: &Variable| {
+            types
+                .get(variable)
+                .cloned()
+                .or_else(|| parent.type_of(variable))
         };
+        let rules = OperatorTypeRules::core();
         let mut typed = assumptions
             .iter()
             .map(Expr::with_default_metadata)
             .collect::<Vec<Expr<TypedMetadata>>>();
         for expression in &mut typed {
-            TypeResolver::new_partial(&lookup, &OperatorTypeRules::core())
+            let resolver = TypeResolver::new_partial(&lookup as &dyn TypeLookup, &rules);
+            let resolver = if collecting_sequence_evidence {
+                resolver.collecting_sequence_evidence()
+            } else {
+                resolver
+            };
+            resolver
                 .resolve(expression, VisitContext::positive())
                 .map_err(type_error_to_shape_error)?;
         }
@@ -96,8 +171,13 @@ fn infer_types_from_equalities(
         }
         let mut changed = false;
         for (variable, inferred) in candidates {
+            if parent.type_of(&variable).is_some() {
+                continue;
+            }
             if let Some(previous) = types.get(&variable) {
-                if !same_type_structure(previous, &inferred).map_err(type_error_to_shape_error)? {
+                if !same_type_structure(previous, &inferred).map_err(type_error_to_shape_error)?
+                    && scalar_lub(previous.clone(), inferred.clone()).is_err()
+                {
                     return Err(ShapeError::InvalidTyping(format!(
                         "equality gives {} incompatible types",
                         variable_z3_name(&variable)
@@ -210,6 +290,7 @@ fn type_error_to_shape_error(error: TypeError) -> ShapeError {
         TypeError::Ellipsis(error) => ShapeError::InvalidTyping(error.to_string()),
         TypeError::Unsupported(message) => ShapeError::Unsupported(message.to_owned()),
         TypeError::Invalid(message) => ShapeError::InvalidTyping(message.to_owned()),
+        TypeError::InvalidDeclaration(message) => ShapeError::InvalidTyping(message),
         error @ TypeError::UndefinedVariable(_) => ShapeError::InvalidTyping(error.to_string()),
         TypeError::MissingType(variable) => ShapeError::InvalidTyping(format!(
             "missing inferred type for {}",
@@ -643,12 +724,13 @@ fn dimension_bound_is_exhaustive(
 
 struct EnvironmentSpecification {
     variables: BTreeSet<Variable>,
-    explicit_types: BTreeMap<Variable, Vec<TypeExpr<()>>>,
+    explicit_types: BTreeMap<Variable, TypeExpr<()>>,
     dimension_variables: BTreeSet<Variable>,
 }
 
 fn collect_environment_specification(
     assumptions: &[Expr<()>],
+    collecting_sequence_evidence: bool,
 ) -> Result<EnvironmentSpecification, ShapeError> {
     let mut specification = EnvironmentSpecification {
         variables: BTreeSet::new(),
@@ -656,25 +738,39 @@ fn collect_environment_specification(
         dimension_variables: BTreeSet::new(),
     };
     for assumption in assumptions {
-        collect_variables(assumption, &mut specification.variables)?;
+        if !collecting_sequence_evidence {
+            collect_variables(assumption, &mut specification.variables)?;
+        }
         collect_natural_position_variables(assumption, &mut specification.dimension_variables);
-        let RawExpr::Binop(Binop::ElementOf, left, right) = &assumption.raw else {
-            continue;
-        };
-        let RawExpr::Variable(variable) = &left.raw else {
-            continue;
-        };
-        let ty = match &right.raw {
-            RawExpr::Type(ty) => ty.clone(),
-            RawExpr::SetComprehension { domain, .. } => domain.clone(),
-            _ => continue,
-        };
-        collect_type_dimension_variables(&ty, &mut specification.dimension_variables);
-        specification
-            .explicit_types
-            .entry(variable.clone())
-            .or_default()
-            .push(ty);
+        for conjunct in crate::formula::conjunction_views(assumption) {
+            let RawExpr::Binop(Binop::ElementOf, left, right) = &conjunct.raw else {
+                continue;
+            };
+            let RawExpr::Variable(variable) = &left.raw else {
+                continue;
+            };
+            let mut domain = right;
+            while let RawExpr::Binop(Binop::SetDifference, universe, _) = &domain.raw {
+                domain = universe;
+            }
+            let ty = match &domain.raw {
+                RawExpr::Type(ty) | RawExpr::SetComprehension { domain: ty, .. } => ty,
+                _ => continue,
+            };
+            specification
+                .explicit_types
+                .entry(variable.clone())
+                .or_insert_with(|| ty.clone());
+        }
+    }
+    if collecting_sequence_evidence {
+        specification.variables.extend(
+            specification
+                .explicit_types
+                .keys()
+                .chain(&specification.dimension_variables)
+                .cloned(),
+        );
     }
     Ok(specification)
 }

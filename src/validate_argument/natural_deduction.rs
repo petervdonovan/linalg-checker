@@ -166,25 +166,62 @@ fn initialize_scope(
         context.declare_parameter(variable.clone(), TypeExpr::Nat);
         introduced.insert(variable.clone());
     }
+    let ordinary_givens = goal
+        .givens
+        .iter()
+        .filter(|given| !contains_quantifier(given));
+    // Resolve a scope's declarations together when numeric subscripts can name
+    // parameters. The givens still enter the proof in source order.
+    let mut scope_declarations = if ordinary_givens
+        .clone()
+        .any(crate::type_resolver::contains_numeric_subscript)
+    {
+        let givens = ordinary_givens.cloned().collect::<Vec<_>>();
+        let (types, resolved) =
+            infer_declaration_types(&context.types, &givens).map_err(|e| e.to_string())?;
+        Some((types, resolved.into_iter()))
+    } else {
+        None
+    };
     for given in &goal.givens {
-        if !contains_quantifier(given) {
-            let (types, new) = extend_symbolic_types(&context.types, std::slice::from_ref(given))
-                .map_err(|e| e.to_string())?;
-            for variable in &new {
-                context.declare_parameter(variable.clone(), types.types[variable].clone());
+        let meaning = if contains_quantifier(given) {
+            given.clone()
+        } else {
+            let inferred;
+            let (types, resolved) = if let Some((types, givens)) = &mut scope_declarations {
+                (&*types, givens.next().expect("one resolution per given"))
+            } else {
+                let (types, mut givens) =
+                    infer_declaration_types(&context.types, std::slice::from_ref(given))
+                        .map_err(|e| e.to_string())?;
+                inferred = types;
+                (&inferred, givens.pop().expect("one resolution per given"))
+            };
+            for variable in free_variables(std::iter::once(&resolved)) {
+                if context.types.types.contains_key(&variable) {
+                    continue;
+                }
+                let ty = types.types.get(&variable).cloned().ok_or_else(|| {
+                    format!(
+                        "missing inferred type for introduced variable {}",
+                        variable.z3_name()
+                    )
+                })?;
+                context.declare_parameter(variable.clone(), ty);
+                introduced.insert(variable);
             }
-            introduced.extend(new);
-        }
-        let checked = nd::FormulaInterpreter::check(
-            &LexicalInterpreter {
-                givens: &run.givens,
-                max_dimension: run.max_dimension,
-                timings: &run.timings,
-            },
-            context,
-            given,
+            resolved
+        };
+        let meaning = crate::preprocessing::interpret_formula(
+            &context.types,
+            &meaning,
+            &run.givens,
+            run.max_dimension,
+            &run.timings,
         )
         .map_err(|e| e.to_string())?;
+        let checked = nd::CheckedFormula::from_interpreted(context, given, meaning)
+            .map_err(|e| e.to_string())?;
         if let Ok(spec) = QuantifierSpec::from_analyzed(checked.analyzed())
             && !spec.questionable.is_empty()
         {

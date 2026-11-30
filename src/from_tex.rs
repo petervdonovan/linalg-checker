@@ -935,9 +935,7 @@ fn parse_sup_sub(
                 expr(parts[0])?,
                 expr(parts[1])?,
             ));
-        } else if let Some(name) = explicit_text(body).filter(|name| {
-            !name.is_empty() && !name.chars().all(|character| character.is_ascii_digit())
-        }) {
+        } else if let Some(name) = explicit_text(body).filter(|name| !name.is_empty()) {
             if let Ok(variable) = variable_mut(&mut expression, "subscript") {
                 variable.non_numeric_subscript = name;
             } else {

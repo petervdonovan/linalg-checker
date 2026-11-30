@@ -221,16 +221,19 @@ impl<'a> SatQuery<'a> {
             .map(|(i, id)| (id, i))
             .collect();
         let seeds = quantifier::judgment_seeds(context, &checked, &mut codec, &indices)?;
+        let formulas = std::iter::once(&target_value)
+            .chain(&assumption_values)
+            .chain(leaves.iter().map(|(_, value, _)| value));
+        let operators = codec.sat_query_operators(
+            formulas
+                .clone()
+                .chain(seeds.iter().flat_map(|seed| [&seed.term, &seed.ty])),
+        )?;
         let limits = match sizing {
             SearchSizing::Fixed(limits) => limits,
-            SearchSizing::Adaptive(headroom) => adaptive_limits(
-                &codec,
-                std::iter::once(&target_value)
-                    .chain(&assumption_values)
-                    .chain(leaves.iter().map(|(_, value, _)| value)),
-                &seeds,
-                headroom,
-            )?,
+            SearchSizing::Adaptive(headroom) => {
+                adaptive_limits(&codec, formulas, &seeds, headroom)?
+            }
         };
         let tactic = z3::Tactic::new("sat");
         let mut sat_params = Params::new();
@@ -261,6 +264,7 @@ impl<'a> SatQuery<'a> {
             cap.max(bounds.ty).max(bounds.term),
             n,
             limits.max_finop_arity,
+            &operators,
         );
         // Syntax distinguishes Expr from Type; logical positions also require
         // a Boolean value. Bound variables and nonces get their types in scope.

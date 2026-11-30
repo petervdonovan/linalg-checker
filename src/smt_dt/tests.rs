@@ -174,6 +174,38 @@ fn all_supported_operator_families_roundtrip_through_models() {
 }
 
 #[test]
+fn extra_operator_families_roundtrip_in_both_scoped_codecs() {
+    let mut codecs = [
+        ExprDatatype::scoped("fixed_extra_operators", 2),
+        ExprDatatype::scoped_unbounded("adaptive_extra_operators"),
+    ];
+    let inputs = schema::EXTRA_MONOPS
+        .iter()
+        .map(|&(op, _)| RawExpr::Monop(op, variable("x")))
+        .chain(
+            schema::EXTRA_BINOPS
+                .iter()
+                .map(|&(op, _)| RawExpr::Binop(op, variable("x"), variable("y"))),
+        )
+        .chain(
+            schema::EXTRA_FINOPS
+                .iter()
+                .map(|&(op, _)| RawExpr::Finop(op, vec![variable("y"), variable("x")])),
+        );
+    let mut unscoped = ExprDatatype::new("unscoped_extra_operators");
+    for raw in inputs {
+        let input = Expr::new(raw);
+        for codec in &mut codecs {
+            assert_eq!(model_roundtrip(codec, &input), input);
+        }
+        assert!(matches!(
+            unscoped.encode(&input),
+            Err(Error::Unsupported("operator"))
+        ));
+    }
+}
+
+#[test]
 fn comparison_chains_keep_adjacent_pair_semantics() {
     let mut codec = ExprDatatype::new("chain");
     let result = model_roundtrip(&mut codec, &expression("1<2<3<4"));

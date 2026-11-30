@@ -369,6 +369,15 @@ fn options_analysis_encoding_and_solver_failures_are_distinct() {
         search(&c, &atom("undefined"), 1, 3),
         Err(SearchError::InvalidConclusion(_))
     ));
+    let large_literal = Expr::new(RawExpr::NatLiteral(4));
+    let equality = Expr::new(RawExpr::CmpChain(CmpChain {
+        start: large_literal.clone(),
+        assertions: vec![(Cmp::Eq, large_literal)],
+    }));
+    assert!(matches!(
+        search(&c, &equality, 1, 3),
+        Err(SearchError::Encoding(smt_dt::Error::Unsupported(_)))
+    ));
     let l = limits(1, 3);
     assert!(
         matches!(check_status(SatResult::Unsat,None,l),Err(SearchError::NoProofWithinBounds(found)) if found==l)
@@ -384,6 +393,10 @@ fn options_analysis_encoding_and_solver_failures_are_distinct() {
         Err(SearchError::Unknown { .. })
     ));
     assert!(check_status(SatResult::Sat, None, l).is_ok());
+}
+
+#[test]
+fn norm_assumption_allows_reusing_an_unrelated_premise() {
     let mut c = context(&[atom("p")]);
     c.declare_parameter(
         Variable::new("v"),
@@ -400,15 +413,58 @@ fn options_analysis_encoding_and_solver_failures_are_distinct() {
     let checked = c.check(&formula).unwrap();
     c.assume(checked, vec![]).unwrap();
     let before = c.store_counts();
+    let p = atom("p");
+    let (_, derivation) = search(&c, &p, 0, 3).unwrap();
     assert!(matches!(
-        search(&c, &atom("p"), 0, 3),
-        Err(SearchError::Encoding(smt_dt::Error::Unsupported(_)))
+        derivation.proof,
+        NaturalDeductionProof::Reuse {
+            kind: ReuseKind::Literal,
+            ..
+        }
     ));
+    assert_eq!(replay(&c, &derivation.proof, &p), derivation.assumptions);
+    let (_, derivation) = search(&c, &formula, 0, 3).unwrap();
+    assert_eq!(
+        replay(&c, &derivation.proof, &formula),
+        derivation.assumptions
+    );
     assert_eq!(c.store_counts(), before);
-    assert!(matches!(
-        search(&c, &formula, 0, 3),
-        Err(SearchError::Encoding(smt_dt::Error::Unsupported(_)))
-    ));
+}
+
+#[test]
+fn substitutes_equal_vectors_under_norm_in_fixed_and_adaptive_search() {
+    let mut c = context(&[]);
+    for name in ["u", "v"] {
+        c.declare_parameter(
+            Variable::new(name),
+            TypeExpr::Matrix(
+                Expr::new(RawExpr::NatLiteral(2)),
+                Expr::new(RawExpr::NatLiteral(1)),
+            ),
+        );
+    }
+    let equal = |start, end| {
+        Expr::new(RawExpr::CmpChain(CmpChain {
+            start,
+            assertions: vec![(Cmp::Eq, end)],
+        }))
+    };
+    let norm = |name| Expr::new(RawExpr::Monop(Monop::Norm2, atom(name)));
+    let equality = c.check(&equal(atom("u"), atom("v"))).unwrap();
+    let assumption = c.assume(equality, vec![]).unwrap();
+    let goal = equal(norm("u"), norm("v"));
+    let fixed = input_limits(&c, &goal, 2, 3);
+    for sizing in [fixed.into(), SearchSizing::Adaptive("0".parse().unwrap())] {
+        let (_, derivation) =
+            find_proof_with_sizing(&c, &goal, &SurfaceInterpreter, sizing, &Timings::default())
+                .unwrap();
+        assert!(matches!(
+            derivation.proof,
+            NaturalDeductionProof::Subst { .. }
+        ));
+        assert_eq!(derivation.assumptions, BTreeSet::from([assumption]));
+        assert_eq!(replay(&c, &derivation.proof, &goal), derivation.assumptions);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

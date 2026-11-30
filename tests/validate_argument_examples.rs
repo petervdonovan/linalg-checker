@@ -126,7 +126,7 @@ fn failure_examples_match_current_validation() {
         ),
         (
             "A linear-independence definition with quantified coefficients",
-            "subscripted expression is not a sequence",
+            "reference to undefined variable $b$",
         ),
         (
             "A matrix square-root identity with unverified existence",

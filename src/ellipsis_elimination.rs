@@ -11,7 +11,7 @@ use z3::{
 use crate::{
     Cmp, CmpChain, Expr, Finop, NaturalParameter, Range, RawExpr, SeqOp, TypeExpr, Variable,
     deep_clone::deep_clone,
-    enumerable_envspec::infer_symbolic_type_environment,
+    enumerable_envspec::infer_declaration_types,
     expression_utils::{
         all_variables, compare_holeifications, contains_hole, fill_holes, holeifications,
     },
@@ -84,7 +84,11 @@ pub fn eliminate_ellipses<Metadata: Clone + Default>(
     {
         return Ok(clone_forest(expressions));
     }
-    let types = infer_symbolic_type_environment(&untyped).map_err(ModelFindingError::from)?;
+    let (types, untyped) = infer_declaration_types(
+        &crate::type_resolver::SymbolicTypeEnvironment::default(),
+        &untyped,
+    )
+    .map_err(ModelFindingError::from)?;
     let mut premises = Vec::new();
     let mut output = Vec::new();
     for (original, expression) in expressions.iter().zip(&untyped) {

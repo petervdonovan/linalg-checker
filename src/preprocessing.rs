@@ -118,7 +118,17 @@ fn prepare_expression_inner<Metadata, Lookup: TypeLookup>(
     )>,
     timings: &Timings,
 ) -> Result<PreparedExpression, TypeError> {
-    let mut expression: Expr<TypedMetadata> = expression.with_default_metadata();
+    let mut expression: Expr<TypedMetadata> =
+        if crate::type_resolver::contains_numeric_subscript(expression) {
+            let (resolved, _) = crate::type_resolver::resolve_numeric_subscripts(
+                types,
+                &expression.with_default_metadata(),
+                context.clone(),
+            )?;
+            resolved.with_default_metadata()
+        } else {
+            expression.with_default_metadata()
+        };
     let core_rules = OperatorTypeRules::core();
     let mut side_conditions = Vec::new();
 
@@ -506,8 +516,10 @@ pub fn interpret_formula(
     max_dimension: u64,
     timings: &Timings,
 ) -> Result<Expr<()>, TypeError> {
-    if !crate::ellipsis_elimination::contains_ellipses(source) {
-        return Ok(source.clone());
+    let (source, _) =
+        crate::type_resolver::resolve_numeric_subscripts(types, source, VisitContext::positive())?;
+    if !crate::ellipsis_elimination::contains_ellipses(&source) {
+        return Ok(source);
     }
     let mut expression = source.with_default_metadata::<TypedMetadata>();
     loop {

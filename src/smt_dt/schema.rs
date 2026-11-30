@@ -1,5 +1,6 @@
 use super::Error;
 use crate::{Binop, Cmp, Finop, Monop, SeqOp};
+use std::borrow::Cow;
 use z3::{
     DatatypeAccessor, DatatypeBuilder, DatatypeSort,
     ast::{Ast, Datatype},
@@ -14,6 +15,16 @@ pub(super) const MONOPS: &[(Monop, &str)] = &[
     (Monop::Trace, "Trace"),
     (Monop::Det, "Det"),
 ];
+pub(super) const EXTRA_MONOPS: &[(Monop, &str)] = &[
+    (Monop::Nul, "Nul"),
+    (Monop::Range, "Range"),
+    (Monop::SetLiteral, "SetLiteral"),
+    (Monop::Inverse, "Inverse"),
+    (Monop::Norm1, "Norm1"),
+    (Monop::Norm2, "Norm2"),
+    (Monop::NormInfty, "NormInfty"),
+    (Monop::NormFrob, "NormFrob"),
+];
 pub(super) const BINOPS: &[(Binop, &str)] = &[
     (Binop::Div, "Div"),
     (Binop::Power, "Power"),
@@ -22,12 +33,19 @@ pub(super) const BINOPS: &[(Binop, &str)] = &[
     (Binop::InDomain, "InDomain"),
     (Binop::SingleSubscript, "SingleSubscript"),
 ];
+pub(super) const EXTRA_BINOPS: &[(Binop, &str)] = &[
+    (Binop::InnerProd, "InnerProd"),
+    (Binop::SetIntersection, "SetIntersection"),
+    (Binop::SetUnion, "SetUnion"),
+    (Binop::SetDifference, "SetDifference"),
+];
 pub(super) const FINOPS: &[(Finop, &str)] = &[
     (Finop::Plus, "Plus"),
     (Finop::Times, "Times"),
     (Finop::And, "And"),
     (Finop::Or, "Or"),
 ];
+pub(super) const EXTRA_FINOPS: &[(Finop, &str)] = &[(Finop::Max, "Max"), (Finop::Min, "Min")];
 pub(super) const QUANTIFIERS: &[(Finop, &str)] =
     &[(Finop::Forall, "Forall"), (Finop::Exists, "Exists")];
 pub(super) const COMPARISONS: &[(Cmp, &str)] = &[
@@ -45,9 +63,9 @@ pub(super) const SEQOPS: &[(SeqOp, &str)] = &[
     (SeqOp::Map, "Map"),
 ];
 
-pub(super) struct EnumSort<T: 'static> {
+pub(super) struct EnumSort<T: Copy + 'static> {
     pub sort: DatatypeSort,
-    pub values: &'static [(T, &'static str)],
+    pub values: Cow<'static, [(T, &'static str)]>,
 }
 impl<T: Copy + Eq> EnumSort<T> {
     pub fn encode(&self, value: T) -> Result<Datatype, Error> {
@@ -116,6 +134,20 @@ pub(super) struct Schema {
 }
 impl Schema {
     pub fn new(ns: &str, max_finop_arity: Option<usize>, scoped: bool) -> Self {
+        fn operators<T: Copy>(
+            baseline: &'static [(T, &'static str)],
+            extras: &[(T, &'static str)],
+            scoped: bool,
+        ) -> Cow<'static, [(T, &'static str)]> {
+            let mut values = Cow::Borrowed(baseline);
+            if scoped {
+                values.to_mut().extend_from_slice(extras);
+            }
+            values
+        }
+        let monops = operators(MONOPS, EXTRA_MONOPS, scoped);
+        let binops = operators(BINOPS, EXTRA_BINOPS, scoped);
+        let finops = operators(FINOPS, EXTRA_FINOPS, scoped);
         let finite_list = max_finop_arity
             .map(|k| format!("FinopArgs{k}"))
             .unwrap_or_else(|| "ExprList".into());
@@ -229,9 +261,9 @@ impl Schema {
                     ("PDoublePlusOne", &[("half", "Positive")]),
                 ],
             ),
-            enumeration(ns, "Monop", MONOPS),
-            enumeration(ns, "Binop", BINOPS),
-            enumeration(ns, "Finop", FINOPS),
+            enumeration(ns, "Monop", &monops),
+            enumeration(ns, "Binop", &binops),
+            enumeration(ns, "Finop", &finops),
             enumeration(ns, "Quantifier", QUANTIFIERS),
             enumeration(ns, "Comparison", COMPARISONS),
             enumeration(ns, "SeqOp", SEQOPS),
@@ -278,27 +310,27 @@ impl Schema {
             positive: sorts.next().unwrap(),
             monop: EnumSort {
                 sort: sorts.next().unwrap(),
-                values: MONOPS,
+                values: monops,
             },
             binop: EnumSort {
                 sort: sorts.next().unwrap(),
-                values: BINOPS,
+                values: binops,
             },
             finop: EnumSort {
                 sort: sorts.next().unwrap(),
-                values: FINOPS,
+                values: finops,
             },
             quantifier: EnumSort {
                 sort: sorts.next().unwrap(),
-                values: QUANTIFIERS,
+                values: Cow::Borrowed(QUANTIFIERS),
             },
             comparison: EnumSort {
                 sort: sorts.next().unwrap(),
-                values: COMPARISONS,
+                values: Cow::Borrowed(COMPARISONS),
             },
             seqop: EnumSort {
                 sort: sorts.next().unwrap(),
-                values: SEQOPS,
+                values: Cow::Borrowed(SEQOPS),
             },
             expr: sorts.next().unwrap(),
             ty: sorts.next().unwrap(),

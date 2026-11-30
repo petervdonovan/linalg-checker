@@ -4,25 +4,22 @@ use crate::timing::Timings;
 pub(super) fn extend_symbolic_types(
     parent: &SymbolicTypeEnvironment,
     givens: &[Expr<()>],
-) -> Result<(SymbolicTypeEnvironment, BTreeSet<Variable>), ArgumentValidationError> {
-    let variables = free_variables(givens.iter());
-    let introduced = variables
-        .iter()
-        .filter(|variable| !parent.types.contains_key(*variable))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let inferred = infer_symbolic_type_environment(givens)?;
+) -> Result<(SymbolicTypeEnvironment, Vec<Expr<()>>), ArgumentValidationError> {
+    let (inferred, givens) = infer_declaration_types(parent, givens)?;
     let mut extended = parent.clone();
-    for variable in &introduced {
-        let ty = inferred.types.get(variable).cloned().ok_or_else(|| {
+    for variable in free_variables(givens.iter()) {
+        if extended.types.contains_key(&variable) {
+            continue;
+        }
+        let ty = inferred.types.get(&variable).cloned().ok_or_else(|| {
             ShapeError::InvalidTyping(format!(
                 "missing inferred type for introduced variable {}",
                 variable.z3_name()
             ))
         })?;
-        extended.types.insert(variable.clone(), ty);
+        extended.types.insert(variable, ty);
     }
-    Ok((extended, introduced))
+    Ok((extended, givens))
 }
 
 pub(super) fn ensure_expression_bound(

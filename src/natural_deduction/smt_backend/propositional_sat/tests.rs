@@ -1,6 +1,7 @@
-use super::super::tests::{atom, context, quantified_limits, replay};
+use super::super::tests::{atom, context, quantified_limits, replay, typed_quantifier};
 use super::tree::implication;
 use super::*;
+use crate::{Binop, Cmp, CmpChain, Monop};
 
 fn run(c: &ProofContext, goal: &Expr<()>, limits: SearchLimits) -> Result<Derivation, SearchError> {
     let (_, d) = find_proof(c, goal, &SurfaceInterpreter, limits, &Timings::default())?;
@@ -17,6 +18,137 @@ fn test_codec(vars: &[Variable], cap: usize, arity: usize) -> (ExprDatatype, Syn
     }
     let syntax = Syntax::new(&codec, cap, 0);
     (codec, syntax)
+}
+
+#[test]
+fn baseline_query_preserves_sat_head_inventory_and_order() {
+    let c = context(&[atom("p")]);
+    let query =
+        SatQuery::build(&c, &atom("p"), &SurfaceInterpreter, quantified_limits(0, 2)).unwrap();
+    let expected = [
+        ("Implies", None),
+        ("Finite", Some("Plus")),
+        ("Finite", Some("Times")),
+        ("Finite", Some("And")),
+        ("Finite", Some("Or")),
+        ("Quantified", Some("Forall")),
+        ("Quantified", Some("Exists")),
+        ("Unary", Some("Neg")),
+        ("Unary", Some("Not")),
+        ("Unary", Some("Transpose")),
+        ("Unary", Some("Diag")),
+        ("Unary", Some("Trace")),
+        ("Unary", Some("Det")),
+        ("Binary", Some("Div")),
+        ("Binary", Some("Power")),
+        ("Binary", Some("Cast")),
+        ("Binary", Some("ElementOf")),
+        ("Binary", Some("InDomain")),
+        ("Binary", Some("SingleSubscript")),
+        ("Compare", Some("Eq")),
+        ("Compare", Some("Ne")),
+        ("Compare", Some("Lt")),
+        ("Compare", Some("Gt")),
+        ("Compare", Some("Le")),
+        ("Compare", Some("Ge")),
+        ("SequenceOp", Some("Sum")),
+        ("SequenceOp", Some("Prod")),
+        ("SequenceOp", Some("BigOr")),
+        ("SequenceOp", Some("Map")),
+        ("Comprehension", None),
+        ("TypeValue", None),
+        ("SetType", None),
+        ("MatrixType", None),
+        ("SequenceType", None),
+        ("MatrixLiteral", None),
+        ("ExprCons", None),
+        ("MatrixLiteral", None),
+        ("ExprCons", None),
+        ("SequenceLiteral", None),
+        ("MatrixLiteral", None),
+        ("MatrixLiteral", None),
+    ];
+    assert_eq!(query.syntax.heads.len(), expected.len());
+    for (i, (name, tag)) in expected.into_iter().enumerate() {
+        assert_eq!(query.syntax.heads[i].name, name);
+        if tag.is_some() {
+            assert_eq!(query.syntax.connective(name, tag), i);
+        }
+    }
+}
+
+#[test]
+fn query_appends_extra_heads_from_assumptions_premise_views_and_judgment_types() {
+    let mut c = context(&[]);
+    let nat = |n| Expr::new(RawExpr::NatLiteral(n));
+    let vector = TypeExpr::Matrix(nat(2), nat(1));
+    let dependent_vector = TypeExpr::Matrix(
+        Expr::new(RawExpr::Finop(Finop::Max, vec![nat(1), nat(2)])),
+        nat(1),
+    );
+    c.declare_parameter(Variable::new("u"), vector.clone());
+    c.declare_parameter(Variable::new("v"), dependent_vector.clone());
+    let equal_to_self = |term: Expr<()>| {
+        Expr::new(RawExpr::CmpChain(CmpChain {
+            start: term.clone(),
+            assertions: vec![(Cmp::Eq, term)],
+        }))
+    };
+    let goal = equal_to_self(atom("v"));
+    let mut limits = quantified_limits(0, 4);
+    limits.expressions.ty = 4;
+
+    let norm = Expr::new(RawExpr::Monop(Monop::Norm2, atom("u")));
+    c.assume(c.check(&equal_to_self(norm)).unwrap(), vec![])
+        .unwrap();
+    // Retain the ambient assumption while excluding its premise view and seed terms.
+    c.facts.clear();
+
+    let product = Expr::new(RawExpr::Binop(Binop::InnerProd, atom("x"), atom("u")));
+    let premise = typed_quantifier(Finop::Forall, "x", vector, equal_to_self(product));
+    // The body supplies a premise operator. Judgment seed collection skips binder bodies.
+    c.record_external(c.check(&premise).unwrap(), vec![])
+        .unwrap();
+
+    for sizing in [limits.into(), SearchSizing::Adaptive("0".parse().unwrap())] {
+        let query = SatQuery::build_with_options(
+            &c,
+            &goal,
+            &SurfaceInterpreter,
+            sizing,
+            SolverOptions::production(),
+        )
+        .unwrap();
+        let baseline_len = Syntax::with_arity(
+            &query.codec,
+            [
+                query.limits.expressions.formula,
+                query.limits.expressions.ty,
+                query.limits.expressions.term,
+            ]
+            .into_iter()
+            .max()
+            .unwrap(),
+            query.limits.max_rule_slots,
+            query.limits.max_finop_arity,
+            &Default::default(),
+        )
+        .heads
+        .len();
+        let expected = [
+            ("Unary", "Norm2"),
+            ("Binary", "InnerProd"),
+            ("Finite", "Max"),
+        ];
+        assert_eq!(query.syntax.heads.len(), baseline_len + expected.len());
+        for (i, (name, tag)) in expected.into_iter().enumerate() {
+            assert_eq!(query.syntax.connective(name, Some(tag)), baseline_len + i);
+        }
+        let mut codec = query.codec;
+        let term = codec.encode(&atom("v")).unwrap();
+        let ty = codec.encode_scoped_type(&dependent_vector).unwrap();
+        assert!(quantifier::checked_judgment_formula(&c, &codec, &term, &ty).is_ok());
+    }
 }
 
 #[test]
@@ -666,7 +798,8 @@ pub(super) fn certificate_values(
         .map(|v| codec.occurrence_count(v))
         .max()
         .unwrap_or(0);
-    let syntax = Syntax::new(&codec, cap, 0);
+    let operators = codec.sat_query_operators(&values)?;
+    let syntax = Syntax::with_arity(&codec, cap, 0, arity.0, &operators);
     Ok((codec, syntax, values))
 }
 pub(in super::super) fn check_assoc(c: &ProofContext, source: &Expr<()>, goal: &Expr<()>) {

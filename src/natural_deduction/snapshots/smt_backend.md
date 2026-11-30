@@ -1173,7 +1173,7 @@ Remaining assumptions (0): none.
 
 Generalized 1 parameter(s), discharging 0 assumption(s).
 
-- $w_{2}$ generalized as $x^{\prime}$
+- $w_{\text{2}}$ generalized as $x^{\prime}$
 
 Discharged assumptions:
 
@@ -1203,7 +1203,7 @@ Remaining assumptions (0): none.
 
 Generalized 1 parameter(s), discharging 0 assumption(s).
 
-- $w_{2}$ generalized as $x^{\prime}$
+- $w_{\text{2}}$ generalized as $x^{\prime}$
 
 Proof tree:
 
@@ -1228,7 +1228,7 @@ The non-SMT backend found no direct proof from this context.
 
 Remaining assumptions (2): $\exists x^{\prime} \in \mathbb{N}, x^{\prime} = 2$, $\forall x^{\prime} \in \mathbb{N}, \left(x^{\prime} = 2 \implies p\right)$.
 
-Closed the case for $w_{1} \in \mathbb{N}$.
+Closed the case for $w_{\text{1}} \in \mathbb{N}$.
 
 Discharged assumptions:
 

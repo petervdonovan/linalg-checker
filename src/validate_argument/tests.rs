@@ -57,6 +57,58 @@ fn pending_argument_round_trips() {
 }
 
 #[test]
+fn numeric_labels_in_givens_keep_independent_vector_shapes() {
+    let mut argument = Argument::parse_str(
+        r#"# Numeric labels
+
+Given:
+
+- $Q = \begin{bmatrix}Q_1 & Q_2\end{bmatrix}$
+- $Q_1 \in \mathbb{R}^{2 \times 1} \land Q_2 \in \mathbb{R}^{2 \times 2}$
+
+WTS $Q \in \mathbb{R}^{2 \times 3}$"#,
+    );
+    argument.validate(3, &Timings::default()).unwrap();
+    assert!(argument.root.validation.givens_feasible);
+    assert!(!argument.root.validation.checks.is_empty());
+    assert!(
+        argument.root.validation.checks.iter().all(|check| matches!(
+            check,
+            StepCheck::Unsat { .. } | StepCheck::NaturalDeduction { .. }
+        )),
+        "{:?}",
+        argument.root.validation.checks
+    );
+}
+
+#[test]
+fn a_sequence_declaration_resolves_earlier_indices_and_keeps_explicit_labels_distinct() {
+    let mut argument = Argument::parse_str(
+        r#"# Indexed sequence and explicit label
+
+Given:
+
+- $s_1 = 1$
+- $s \in \operatorname{Seq}_2(\mathbb{R})$
+- $s_{\text{1}} \in \mathbb{R}$
+- $s_{\text{1}} = 2$
+
+WTS $s_1 \ne s_{\text{1}}$"#,
+    );
+    argument.validate(2, &Timings::default()).unwrap();
+    assert!(argument.root.validation.givens_feasible);
+    assert!(!argument.root.validation.checks.is_empty());
+    assert!(
+        argument.root.validation.checks.iter().all(|check| matches!(
+            check,
+            StepCheck::Unsat { .. } | StepCheck::NaturalDeduction { .. }
+        )),
+        "{:?}",
+        argument.root.validation.checks
+    );
+}
+
+#[test]
 fn proof_sentence_ignores_surrounding_commentary() {
     let commented = r#"# Commented proof
 

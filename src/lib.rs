@@ -195,6 +195,14 @@ impl Variable {
         }
     }
 
+    pub(crate) fn has_numeric_label(&self) -> bool {
+        !self.non_numeric_subscript.is_empty()
+            && self
+                .non_numeric_subscript
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+    }
+
     pub fn z3_name(&self) -> String {
         let mut name = self.name.clone();
         for annotation in &self.annotations {
@@ -206,7 +214,12 @@ impl Variable {
             };
         }
         if !self.non_numeric_subscript.is_empty() {
-            name = format!("{name}_{{{}}}", self.non_numeric_subscript);
+            if self.has_numeric_label() {
+                // Keep a numeric name label distinct from a concrete sequence element.
+                name = format!(r"{name}_{{\text{{{}}}}}", self.non_numeric_subscript);
+            } else {
+                name = format!("{name}_{{{}}}", self.non_numeric_subscript);
+            }
         }
         for annotation in &self.annotations {
             if matches!(annotation, Annotation::Prime) {

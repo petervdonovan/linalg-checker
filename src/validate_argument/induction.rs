@@ -71,7 +71,7 @@ pub(super) fn infer_induction_start(
             .map(|given| substitute_free_variable(given, variable, &replacement))
             .collect::<Vec<_>>();
         let conclusion = substitute_free_variable(&goal.conclusion, variable, &replacement);
-        let (types, _) = match extend_symbolic_types(parent_types, &givens) {
+        let (types, givens) = match extend_symbolic_types(parent_types, &givens) {
             Ok(types) => types,
             Err(ArgumentValidationError::Shape(ShapeError::InvalidTyping(_))) => continue,
             Err(error) => return Err(error),

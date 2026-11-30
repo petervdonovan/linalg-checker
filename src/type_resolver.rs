@@ -2,11 +2,14 @@ mod bindings;
 pub(crate) use bindings::avoid_bound_collisions;
 mod quantifier;
 pub use quantifier::{QuantifierKind, QuantifierSpec, analyze_quantifier};
+mod subscripts;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
     fmt,
 };
+use subscripts::numeric_subscript;
+pub(crate) use subscripts::{contains_numeric_subscript, resolve_numeric_subscripts};
 
 use crate::type_expr::{abstract_type_variable, open_sequence_element};
 use crate::{
@@ -21,6 +24,7 @@ pub enum TypeError {
     UndefinedVariable(Variable),
     Ellipsis(Box<crate::ellipsis_elimination::EllipsisEliminationError>),
     Invalid(&'static str),
+    InvalidDeclaration(String),
     Unsupported(&'static str),
 }
 
@@ -35,6 +39,7 @@ impl fmt::Display for TypeError {
                 Expr::<()>::new(RawExpr::Variable(variable.clone())).as_latex()
             ),
             Self::Invalid(message) | Self::Unsupported(message) => f.write_str(message),
+            Self::InvalidDeclaration(message) => f.write_str(message),
         }
     }
 }
@@ -118,6 +123,7 @@ pub fn analyze_expression(
     types: &SymbolicTypeEnvironment,
     expression: &Expr<()>,
 ) -> Result<Expr<TypedMetadata>, TypeError> {
+    let (expression, _) = resolve_numeric_subscripts(types, expression, VisitContext::positive())?;
     let mut typed = expression.with_default_metadata();
     TypeResolver::new_partial(types, &OperatorTypeRules::surface())
         .resolve(&mut typed, VisitContext::positive())?;
@@ -145,7 +151,7 @@ pub fn analyze_expression(
         return Err(error);
     }
     typed.get_mut().unwrap().meta.free_variables = Some(crate::formula::free_variables_in_context(
-        std::iter::once(expression),
+        std::iter::once(&expression),
         &types.types.keys().cloned().collect(),
     ));
     Ok(typed)
@@ -362,18 +368,19 @@ impl TypeLookup for SymbolicTypeEnvironment {
     }
 }
 
-pub struct TypeResolver<'a, Lookup> {
+pub struct TypeResolver<'a, Lookup: ?Sized> {
     types: &'a Lookup,
     rules: &'a OperatorTypeRules,
     local_bindings: Vec<(Variable, TypeExpr<()>)>,
     set_depth: usize,
     in_dimension_expression: bool,
     allow_missing_variables: bool,
+    collecting_sequence_evidence: bool,
     preserve_bindings: bool,
     error: Option<TypeError>,
 }
 
-impl<'a, Lookup: TypeLookup> TypeResolver<'a, Lookup> {
+impl<'a, Lookup: TypeLookup + ?Sized> TypeResolver<'a, Lookup> {
     pub fn new(types: &'a Lookup, rules: &'a OperatorTypeRules) -> Self {
         Self {
             types,
@@ -382,6 +389,7 @@ impl<'a, Lookup: TypeLookup> TypeResolver<'a, Lookup> {
             set_depth: 0,
             in_dimension_expression: false,
             allow_missing_variables: false,
+            collecting_sequence_evidence: false,
             preserve_bindings: false,
             error: None,
         }
@@ -395,9 +403,15 @@ impl<'a, Lookup: TypeLookup> TypeResolver<'a, Lookup> {
             set_depth: 0,
             in_dimension_expression: false,
             allow_missing_variables: true,
+            collecting_sequence_evidence: false,
             preserve_bindings: false,
             error: None,
         }
+    }
+
+    pub(crate) fn collecting_sequence_evidence(mut self) -> Self {
+        self.collecting_sequence_evidence = true;
+        self
     }
 
     pub(crate) fn with_saved_bindings(mut self) -> Self {
@@ -473,6 +487,9 @@ impl<'a, Lookup: TypeLookup> TypeResolver<'a, Lookup> {
                     TypeExpr::Nat
                 } else if self.allow_missing_variables {
                     return Ok(None);
+                } else if variable.has_numeric_label() {
+                    // A surface subscript may resolve to a label absent from the lookup.
+                    return Err(TypeError::UndefinedVariable(variable.clone()));
                 } else {
                     panic!(
                         "variable {} has no symbolically inferred type",
@@ -506,6 +523,11 @@ impl<'a, Lookup: TypeLookup> TypeResolver<'a, Lookup> {
                     return Ok(None);
                 };
                 let TypeExpr::Seq(element, _) = sequence_type else {
+                    if self.collecting_sequence_evidence
+                        && numeric_subscript(&expression.raw).is_some()
+                    {
+                        return Ok(None);
+                    }
                     return Err(TypeError::Invalid(
                         "subscripted expression is not a sequence",
                     ));
@@ -563,7 +585,9 @@ impl<'a, Lookup: TypeLookup> TypeResolver<'a, Lookup> {
     }
 }
 
-impl<Metadata: MaybeTyped, Lookup: TypeLookup> VisitMut<Metadata> for TypeResolver<'_, Lookup> {
+impl<Metadata: MaybeTyped, Lookup: TypeLookup + ?Sized> VisitMut<Metadata>
+    for TypeResolver<'_, Lookup>
+{
     fn visit_expr_mut(&mut self, context: VisitContext, node: &mut Expr<Metadata>) {
         let _logical_polarity = context.logical_polarity;
         if self.error.is_some() {
@@ -631,6 +655,9 @@ impl<Metadata: MaybeTyped, Lookup: TypeLookup> VisitMut<Metadata> for TypeResolv
                     self.visit_expr_mut(context.clone(), c);
                 }
                 RawExpr::Finop(Finop::Forall | Finop::Exists, expressions) => {
+                    if self.collecting_sequence_evidence {
+                        return;
+                    }
                     if expressions.len() < 2 {
                         self.error = Some(TypeError::Invalid(
                             "quantifier requires premises and a body",
@@ -659,8 +686,17 @@ impl<Metadata: MaybeTyped, Lookup: TypeLookup> VisitMut<Metadata> for TypeResolv
                             return;
                         }
                         let inferred =
-                            match crate::enumerable_envspec::infer_symbolic_type_environment(
+                            match crate::enumerable_envspec::infer_resolved_symbolic_type_environment(
                                 &premises,
+                                &|v: &Variable| {
+                                    self.local_bindings.iter().rev()
+                                        .find(|(bound, _)| bound == v)
+                                        .map(|(_, ty)| ty.clone())
+                                        .or_else(|| context.active_ranges.iter()
+                                            .any(|range| &range.index_variable == v)
+                                            .then_some(TypeExpr::Nat))
+                                        .or_else(|| self.types.type_of(v))
+                                },
                             ) {
                                 Ok(types) => types,
                                 Err(_) => {
@@ -814,6 +850,12 @@ impl<Metadata: MaybeTyped, Lookup: TypeLookup> VisitMut<Metadata> for TypeResolv
                 self.in_dimension_expression = previous;
             }
         }
+    }
+}
+
+impl<F: Fn(&Variable) -> Option<TypeExpr<()>>> TypeLookup for F {
+    fn type_of(&self, variable: &Variable) -> Option<TypeExpr<()>> {
+        self(variable)
     }
 }
 

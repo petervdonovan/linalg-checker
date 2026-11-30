@@ -14,8 +14,7 @@ use crate::{
     RawExpr, TypeExpr, Variable,
     enumerable_envspec::{
         ShapeError, extract_prepared_environment_iterator,
-        extract_prepared_environment_iterator_with_required_context,
-        infer_symbolic_type_environment,
+        extract_prepared_environment_iterator_with_required_context, infer_declaration_types,
     },
     formula::{contains_quantifier, free_variables, is_quantifier, substitute_free_variable},
     model_finding::{

@@ -1,7 +1,22 @@
 //! Ground syntax bridge for the Boolean occurrence encoding. Datatypes here
 //! are concrete syntax trees used by the scoped codec, never solver variables.
 use super::*;
-use schema::{BINOPS, COMPARISONS, FINOPS, MONOPS, QUANTIFIERS, SEQOPS};
+use crate::{Binop, Monop};
+use schema::{
+    BINOPS, COMPARISONS, EXTRA_BINOPS, EXTRA_FINOPS, EXTRA_MONOPS, FINOPS, MONOPS, QUANTIFIERS,
+    SEQOPS,
+};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Operator {
+    Unary(Monop),
+    Binary(Binop),
+    Finite(Finop),
+}
+
+#[derive(Default)]
+pub(crate) struct QueryOperators(HashSet<Operator>);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     Expr,
@@ -17,6 +32,23 @@ pub(crate) struct Head {
     pub variadic: bool,
     payload: Vec<Datatype>,
 }
+impl Operator {
+    fn head(self, schema: &schema::Schema, arity: usize) -> Head {
+        let (name, width, tag) = match self {
+            Self::Unary(op) => ("Unary", 1, schema.monop.encode(op)),
+            Self::Binary(op) => ("Binary", 2, schema.binop.encode(op)),
+            Self::Finite(op) => ("Finite", arity, schema.finop.encode(op)),
+        };
+        Head {
+            name,
+            kind: Expr,
+            fields: vec![Expr; width],
+            binder: None,
+            variadic: matches!(self, Self::Finite(_)),
+            payload: vec![tag.unwrap()],
+        }
+    }
+}
 pub(crate) struct Syntax {
     pub leaves: Vec<(Kind, Datatype)>,
     pub heads: Vec<Head>,
@@ -29,10 +61,22 @@ pub(crate) struct Syntax {
 impl Syntax {
     #[cfg(test)]
     pub fn new(c: &ExprDatatype, cap: usize, n: usize) -> Self {
-        Self::with_arity(c, cap, n, c.max_finop_arity().unwrap())
+        Self::with_arity(
+            c,
+            cap,
+            n,
+            c.max_finop_arity().unwrap(),
+            &QueryOperators::default(),
+        )
     }
 
-    pub fn with_arity(c: &ExprDatatype, cap: usize, n: usize, arity: usize) -> Self {
+    pub fn with_arity(
+        c: &ExprDatatype,
+        cap: usize,
+        n: usize,
+        arity: usize,
+        operators: &QueryOperators,
+    ) -> Self {
         let s = &c.schema;
         let mut leaves = Vec::new();
         for name in ["BoolType", "NatType", "IntType", "RealType"] {
@@ -76,125 +120,111 @@ impl Syntax {
         let literal = leaves.len();
         leaves.push((Expr, c.node("NatLiteral", &[c.natural(0)])));
         let mut heads = Vec::new();
-        let mut add = |name, kind, fields: Vec<Kind>, payload, binder, variadic| {
+        let add = |heads: &mut Vec<Head>, name, kind, fields: Vec<Kind>, payload, binder| {
             heads.push(Head {
                 name,
                 kind,
                 fields,
                 payload,
                 binder,
-                variadic,
+                variadic: false,
             })
         };
-        add("Implies", Expr, vec![Expr, Expr], vec![], None, false);
+        add(&mut heads, "Implies", Expr, vec![Expr, Expr], vec![], None);
         for &(op, _) in FINOPS {
-            add(
-                "Finite",
-                Expr,
-                vec![Expr; arity],
-                vec![s.finop.encode(op).unwrap()],
-                None,
-                true,
-            );
+            heads.push(Operator::Finite(op).head(s, arity));
         }
         for &(op, _) in QUANTIFIERS {
             add(
+                &mut heads,
                 "Quantified",
                 Expr,
                 vec![Type, Expr],
                 vec![s.quantifier.encode(op).unwrap()],
                 Some(1),
-                false,
             );
         }
         for &(op, _) in MONOPS {
-            add(
-                "Unary",
-                Expr,
-                vec![Expr],
-                vec![s.monop.encode(op).unwrap()],
-                None,
-                false,
-            );
+            heads.push(Operator::Unary(op).head(s, arity));
         }
         for &(op, _) in BINOPS {
-            add(
-                "Binary",
-                Expr,
-                vec![Expr, Expr],
-                vec![s.binop.encode(op).unwrap()],
-                None,
-                false,
-            );
+            heads.push(Operator::Binary(op).head(s, arity));
         }
         for &(op, _) in COMPARISONS {
             add(
+                &mut heads,
                 "Compare",
                 Expr,
                 vec![Expr, Expr],
                 vec![s.comparison.encode(op).unwrap()],
                 None,
-                false,
             );
         }
         for &(op, _) in SEQOPS {
             add(
+                &mut heads,
                 "SequenceOp",
                 Expr,
                 vec![Expr; 3],
                 vec![s.seqop.encode(op).unwrap()],
                 Some(2),
-                false,
             );
         }
         add(
+            &mut heads,
             "Comprehension",
             Expr,
             vec![Type, Expr],
             vec![],
             Some(1),
-            false,
         );
-        add("TypeValue", Expr, vec![Type], vec![], None, false);
-        add("SetType", Type, vec![Type], vec![], None, false);
-        add("MatrixType", Type, vec![Expr, Expr], vec![], None, false);
+        add(&mut heads, "TypeValue", Expr, vec![Type], vec![], None);
+        add(&mut heads, "SetType", Type, vec![Type], vec![], None);
         add(
+            &mut heads,
+            "MatrixType",
+            Type,
+            vec![Expr, Expr],
+            vec![],
+            None,
+        );
+        add(
+            &mut heads,
             "SequenceType",
             Type,
             vec![Expr, Expr],
             vec![],
             Some(0),
-            false,
         );
         for i in 0..c.dimensions.values.len() {
             add(
+                &mut heads,
                 "Basis",
                 Expr,
                 vec![Expr],
                 vec![c.natural(i as u64)],
                 None,
-                false,
             );
         }
         for len in 0..=cap {
             if len > 0 {
                 add(
+                    &mut heads,
                     "ExprCons",
                     List(len),
                     vec![Expr, List(len - 1)],
                     vec![],
                     None,
-                    false,
                 );
             }
             if len >= 2 {
                 add(
+                    &mut heads,
                     "SequenceLiteral",
                     Expr,
                     vec![List(len)],
                     vec![],
                     None,
-                    false,
                 );
             }
             let shapes = if len == 0 {
@@ -207,15 +237,25 @@ impl Syntax {
             };
             for (r, k) in shapes {
                 add(
+                    &mut heads,
                     "MatrixLiteral",
                     Expr,
                     vec![List(len)],
                     vec![c.natural(r as u64), c.natural(k as u64)],
                     None,
-                    false,
                 );
             }
         }
+        // Keep baseline head indices stable and append only operators used by the query.
+        heads.extend(
+            EXTRA_MONOPS
+                .iter()
+                .map(|&(op, _)| Operator::Unary(op))
+                .chain(EXTRA_BINOPS.iter().map(|&(op, _)| Operator::Binary(op)))
+                .chain(EXTRA_FINOPS.iter().map(|&(op, _)| Operator::Finite(op)))
+                .filter(|op| operators.0.contains(op))
+                .map(|op| op.head(s, arity)),
+        );
         Self {
             leaves,
             heads,
@@ -341,6 +381,43 @@ impl ExprDatatype {
                     .any(|s| s.sort == c.get_sort())
             })
             .collect())
+    }
+
+    pub(crate) fn sat_query_operators<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Datatype>,
+    ) -> Result<QueryOperators, Error> {
+        let mut operators = QueryOperators::default();
+        let mut seen = HashSet::new();
+        let mut pending: Vec<_> = roots.into_iter().cloned().collect();
+        while let Some(value) = pending.pop() {
+            if !seen.insert(value.clone()) {
+                continue;
+            }
+            let declaration = value.decl().name();
+            let name = declaration.rsplit('.').next().unwrap();
+            let op = match name {
+                "Unary" => {
+                    let op = self.schema.monop.decode(&field(&value, 0)?)?;
+                    (!MONOPS.iter().any(|&(baseline, _)| op == baseline))
+                        .then_some(Operator::Unary(op))
+                }
+                "Binary" => {
+                    let op = self.schema.binop.decode(&field(&value, 0)?)?;
+                    (!BINOPS.iter().any(|&(baseline, _)| op == baseline))
+                        .then_some(Operator::Binary(op))
+                }
+                "Finite" => {
+                    let op = self.schema.finop.decode(&field(&value, 0)?)?;
+                    (!FINOPS.iter().any(|&(baseline, _)| op == baseline))
+                        .then_some(Operator::Finite(op))
+                }
+                _ => None,
+            };
+            operators.0.extend(op);
+            pending.extend(self.sat_children(&value, name == "Finite")?);
+        }
+        Ok(operators)
     }
 
     pub(crate) fn sat_size(&self, value: &Datatype) -> Result<SatSize, Error> {

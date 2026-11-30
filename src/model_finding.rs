@@ -16,10 +16,7 @@ use z3::{
 use crate::{
     Binop, Cmp, CmpChain, Environment, Expr, Matrix, Model, Monop, NaturalParameter, RawExpr,
     TypeExpr, Variable,
-    enumerable_envspec::{
-        ShapeError, extract_prepared_environment_iterator_with_required_context,
-        infer_symbolic_type_environment,
-    },
+    enumerable_envspec::{ShapeError, extract_prepared_environment_iterator_with_required_context},
     preprocessing::{PreparedExpression, prepare_expression},
     to_z3::{LoweredExistence, LoweredSideCondition, ToZ3Error, Z3Object, to_z3},
     type_resolver::{MaybeTyped, SymbolicTypeEnvironment},
@@ -273,7 +270,10 @@ pub(crate) fn solve_given_environment(
     declarations: &[Expr<()>],
     assertions: &[Expr<()>],
 ) -> Result<ModelOrUnsat, ModelFindingError> {
-    let symbolic_types = infer_symbolic_type_environment(declarations)?;
+    let (symbolic_types, declarations) = crate::enumerable_envspec::infer_declaration_types(
+        &SymbolicTypeEnvironment::default(),
+        declarations,
+    )?;
     let context = VisitContext {
         logical_polarity: true,
         active_ranges: Vec::new(),
@@ -284,7 +284,7 @@ pub(crate) fn solve_given_environment(
         .map(|expression| prepare_expression(&symbolic_types, expression, context.clone()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(ToZ3Error::from)?;
-    let environment = assignment_from_declarations(declarations)?;
+    let environment = assignment_from_declarations(&declarations)?;
     solve_prepared_environment(&environment, &symbolic_types, &prepared)
 }
 

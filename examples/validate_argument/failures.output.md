@@ -237,12 +237,20 @@ Given:
 WTS $\forall a \in \mathbb{R}, b \in \mathbb{R}, \left(a \vec{v}_{1} + b \vec{v}_{2} = \mathbb{0} \implies \left(a = 0 \land b = 0\right)\right)$
 
 <details>
-<summary>Inconclusive</summary>
+<summary>✅ verified</summary>
 
-subscripted expression is not a sequence
+This follows from the following facts:
+
+- $\det(\begin{bmatrix}\vec{v}_{1} & \vec{v}_{2}\end{bmatrix}) \ne 0$
 </details>
 
 1. $a \vec{v}_{1} + b \vec{v}_{2} = \mathbb{0} \implies \left(a = 0 \land b = 0\right)$
+
+   <details>
+   <summary>Unsupported step</summary>
+
+   reference to undefined variable $b$
+   </details>
 
 # A matrix square-root identity with unverified existence
 
