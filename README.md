@@ -24,9 +24,13 @@ place of `--natural-deduction-smt` to limit SMT inferences to substitution,
 equality reflexivity, associativity, and commutativity. Either SMT mode can use
 a given equality in both directions. The maximum dimension
 defaults to 2 and can be set with `--max-dimension N`. SMT natural deduction
-tries two and then three rule slots with the givens and previous step, followed
-by three slots with the full context when it differs. Each stage has a 30-second
-solver timeout. The report includes each attempted stage. Formula slots, type
+tries up to two rule slots with the givens and previous step, then the maximum
+with those premises and, if the context differs, with the full context. The
+maximum defaults to three and can be set with `--smt-max-proof-slots N`. Each
+stage defaults to a 30-second solver timeout, configurable in milliseconds with
+`--smt-timeout-ms MS`. Both options apply to either SMT mode. The timeout must
+be positive, and a zero slot limit allows only proofs without inference slots.
+The report includes each attempted stage. Formula slots, type
 slots, and finite-operator arity adapt to that stage's inputs, with 20% headroom
 rounded up. Proof inputs are sized to support the
 rules at that arity. With either SMT mode, use `--smt-headroom 0`

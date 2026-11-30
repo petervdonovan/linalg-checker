@@ -265,6 +265,8 @@ pub struct ValidationOptions {
     pub qf_ra: bool,
     pub natural_deduction: bool,
     pub natural_deduction_smt: Option<SearchSizing>,
+    /// Maximum rule slots for adaptive SMT search. Fixed sizing has its own limit.
+    pub smt_max_proof_slots: usize,
     /// Inferences available to each SMT search stage.
     pub smt_rules: ProofRuleSet,
     pub smt_axioms: SmtAxiomSet,
@@ -276,6 +278,7 @@ impl From<ValidationConfig> for ValidationOptions {
             validated_premises_only: false,
             smt_rules: ProofRuleSet::all(),
             smt_axioms: SmtAxiomSet::default(),
+            smt_max_proof_slots: 3,
             qf_ra: config.qf_ra,
             natural_deduction: config.natural_deduction,
             natural_deduction_smt: config.natural_deduction_smt.map(SearchSizing::Fixed),

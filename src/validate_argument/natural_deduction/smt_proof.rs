@@ -36,7 +36,8 @@ pub(super) fn prove(
         focused.facts.retain(selected);
         focused
     });
-    run_stages(sizing, focused.is_some(), checks, |premises, rule_slots| {
+    let stages = search_stages(sizing, run.config.smt_max_proof_slots, focused.is_some());
+    run_stages(sizing, stages, checks, |premises, rule_slots| {
         let reduced = focused
             .as_ref()
             .filter(|_| premises == SmtPremiseScope::Focused);
@@ -55,11 +56,11 @@ pub(super) fn prove(
 
 fn run_stages<T>(
     sizing: SearchSizing,
-    contexts_differ: bool,
+    stages: impl Iterator<Item = (SmtPremiseScope, usize)>,
     checks: &mut Vec<StepCheck>,
     mut attempt: impl FnMut(SmtPremiseScope, usize) -> (Result<T, AttemptFailure>, StepValidationData),
 ) -> (Result<T, String>, StepValidationData) {
-    let mut stages = search_stages(sizing, contexts_differ).peekable();
+    let mut stages = stages.peekable();
     while let Some((premises, rule_slots)) = stages.next() {
         let (result, validation) = attempt(premises, rule_slots);
         if !matches!(sizing, SearchSizing::Fixed(_)) {
@@ -99,6 +100,7 @@ fn run_stages<T>(
 
 fn search_stages(
     sizing: SearchSizing,
+    max_proof_slots: usize,
     contexts_differ: bool,
 ) -> impl Iterator<Item = (SmtPremiseScope, usize)> {
     use SmtPremiseScope::{Focused, Full};
@@ -109,9 +111,9 @@ fn search_stages(
             Some((Full, limits.max_rule_slots)),
         ],
         _ => [
-            Some((Focused, 2)),
-            Some((Focused, 3)),
-            contexts_differ.then_some((Full, 3)),
+            (max_proof_slots > 2).then_some((Focused, 2)),
+            Some((Focused, max_proof_slots)),
+            contexts_differ.then_some((Full, max_proof_slots)),
         ],
     };
     stages.into_iter().flatten()
@@ -146,7 +148,14 @@ mod tests {
             timeout_ms: Some(30_000),
         };
         let mut checks = Vec::new();
-        let (result, _) = run_stages(sizing, true, &mut checks, |scope, slots| {
+        let stages = |contexts_differ| {
+            search_stages(
+                sizing,
+                ValidationOptions::default().smt_max_proof_slots,
+                contexts_differ,
+            )
+        };
+        let (result, _) = run_stages(sizing, stages(true), &mut checks, |scope, slots| {
             let result = match (scope, slots) {
                 (Focused, 2) => Err(SearchError::NoProofWithinBounds(limits)),
                 (Focused, 3) => Err(SearchError::Timeout {
@@ -182,12 +191,16 @@ mod tests {
             ]
         ));
         assert_eq!(
-            search_stages(sizing, false).collect::<Vec<_>>(),
+            stages(false).collect::<Vec<_>>(),
             [(Focused, 2), (Focused, 3)]
+        );
+        assert_eq!(
+            search_stages(sizing, 4, true).collect::<Vec<_>>(),
+            [(Focused, 2), (Focused, 4), (Full, 4)]
         );
 
         checks.clear();
-        let (result, _) = run_stages(sizing, true, &mut checks, |scope, slots| {
+        let (result, _) = run_stages(sizing, stages(true), &mut checks, |scope, slots| {
             assert_eq!((scope, slots), (Focused, 2));
             (Ok(()), StepValidationData::default())
         });

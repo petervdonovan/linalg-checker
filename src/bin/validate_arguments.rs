@@ -2,6 +2,7 @@ use std::{
     env,
     fmt::Display,
     fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -32,18 +33,21 @@ Options:
   --no-auto-smt-axioms     Select only explicitly requested families
   --smt-axioms FAMILY       Add transpose, inner-product, algebra, subspaces, or all (repeatable)
   --smt-headroom FRACTION  Add this fraction to adaptive SMT bounds (default: 0.2)
+  --smt-timeout-ms MS      Set the per-stage solver timeout in milliseconds (default: 30000)
+  --smt-max-proof-slots N  Set the maximum number of SMT proof slots (default: 3)
   --max-dimension N        Set the maximum dimension (default: 2)
   -h, --help               Print help
 
 With no backend flags, QF_RA and local natural deduction are enabled.
 If any backend flags are present, only the named backends are enabled.
 Full SMT selects axiom families from operators in the goal and visible premises.
-SMT proof search tries 2 and 3 rule slots with focused premises, then 3 with the
-full context if it differs. Each stage has a 30-second solver timeout. Formula
+SMT proof search tries up to 2 rule slots with focused premises, then the
+configured maximum with focused premises and, if different, the full context.
+Each stage defaults to a 30-second solver timeout. Formula
 slots, type slots, and finite-operator arity grow with the inputs to each stage.
 Proof width supports all rule inputs at that arity. Use --smt-headroom 0
-to size the adaptive bounds without extra capacity. This option requires
-either SMT backend. The two SMT backend flags are mutually exclusive.
+to size the adaptive bounds without extra capacity. These SMT search options
+require either SMT backend. The two SMT backend flags are mutually exclusive.
 Parse-only mode takes no validation options.
 ";
 
@@ -68,6 +72,8 @@ fn parse_command() -> Result<Option<Command>, String> {
     let mut verbose = false;
     let mut max_dimension = None;
     let mut smt_headroom = None;
+    let mut smt_timeout_ms = None;
+    let mut smt_max_proof_slots = None;
     let mut smt = false;
     let mut rewrite = false;
     let mut parse_only = false;
@@ -163,6 +169,30 @@ fn parse_command() -> Result<Option<Command>, String> {
                     }
                     continue;
                 }
+                Some("--smt-timeout-ms") => {
+                    let value = args.next().ok_or("--smt-timeout-ms requires a value")?;
+                    let timeout = value
+                        .to_str()
+                        .and_then(|value| value.parse::<NonZeroU32>().ok())
+                        .ok_or("--smt-timeout-ms must be a positive integer in range")?;
+                    if smt_timeout_ms.replace(timeout).is_some() {
+                        return Err("--smt-timeout-ms may be specified once".into());
+                    }
+                    continue;
+                }
+                Some("--smt-max-proof-slots") => {
+                    let value = args
+                        .next()
+                        .ok_or("--smt-max-proof-slots requires a value")?;
+                    let slots = value
+                        .to_str()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .ok_or("--smt-max-proof-slots must be an unsigned integer in range")?;
+                    if smt_max_proof_slots.replace(slots).is_some() {
+                        return Err("--smt-max-proof-slots may be specified once".into());
+                    }
+                    continue;
+                }
                 Some(option) if option.starts_with('-') => {
                     return Err(format!("unknown option {option}"));
                 }
@@ -179,6 +209,14 @@ fn parse_command() -> Result<Option<Command>, String> {
     if config.smt_axioms != Default::default() && !smt {
         return Err("axiom selection requires --natural-deduction-smt".into());
     }
+    let smt_search_option = [
+        smt_headroom.map(|_| "--smt-headroom"),
+        smt_timeout_ms.map(|_| "--smt-timeout-ms"),
+        smt_max_proof_slots.map(|_| "--smt-max-proof-slots"),
+    ]
+    .into_iter()
+    .flatten()
+    .next();
     let validation = if parse_only {
         if output.is_some()
             || timings.is_some()
@@ -186,7 +224,7 @@ fn parse_command() -> Result<Option<Command>, String> {
             || max_dimension.is_some()
             || config.validated_premises_only
             || has_backend_flags
-            || smt_headroom.is_some()
+            || smt_search_option.is_some()
         {
             return Err("--parse-only cannot be combined with validation options".into());
         }
@@ -195,14 +233,20 @@ fn parse_command() -> Result<Option<Command>, String> {
         if smt && rewrite {
             return Err("--natural-deduction-smt and --natural-deduction-smt-rewrite are mutually exclusive".into());
         }
-        if smt_headroom.is_some() && !smt && !rewrite {
-            return Err("--smt-headroom requires --natural-deduction-smt or --natural-deduction-smt-rewrite".into());
+        if let Some(option) = smt_search_option
+            && !smt
+            && !rewrite
+        {
+            return Err(format!(
+                "{option} requires --natural-deduction-smt or --natural-deduction-smt-rewrite"
+            ));
         }
         if smt || rewrite {
             config.natural_deduction_smt = Some(SearchSizing::AdaptiveWithTimeout {
                 headroom: smt_headroom.unwrap_or_default(),
-                timeout_ms: 30_000,
+                timeout_ms: smt_timeout_ms.map_or(30_000, NonZeroU32::get),
             });
+            config.smt_max_proof_slots = smt_max_proof_slots.unwrap_or(config.smt_max_proof_slots);
         }
         let output = output.ok_or("validation requires --output PATH")?;
         if timings

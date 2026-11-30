@@ -200,6 +200,41 @@ fn adaptive_smt_search_accepts_zero_headroom() {
 }
 
 #[test]
+fn adaptive_smt_search_respects_the_configured_slot_limit() {
+    let dir = Workspace::new();
+    let input = dir.input("# False claim\n\nWTS $1 = 0$\n");
+    let output = dir.path("report.md");
+    for backend in ["--natural-deduction-smt", "--natural-deduction-smt-rewrite"] {
+        for (limit, expected) in [
+            ("0", &["0"][..]),
+            ("1", &["1"][..]),
+            ("2", &["2"][..]),
+            ("4", &["2", "4"][..]),
+        ] {
+            let run = validate(
+                &input,
+                &output,
+                &[
+                    backend,
+                    "--smt-timeout-ms",
+                    "50",
+                    "--smt-max-proof-slots",
+                    limit,
+                ],
+            );
+            status(&run, 0);
+            let report = fs::read_to_string(&output).unwrap();
+            let attempted_slots: Vec<_> = report
+                .lines()
+                .filter_map(|line| line.split_once(" slots using the givens and previous step"))
+                .map(|(stage, _)| stage.split_whitespace().last().unwrap())
+                .collect();
+            assert_eq!(attempted_slots, expected, "{report}");
+        }
+    }
+}
+
+#[test]
 fn timings_and_verbose_are_independent_of_validation_output() {
     let dir = Workspace::new();
     let input = dir.input(
@@ -253,6 +288,8 @@ fn validation_options_reject_conflicts_and_parse_errors_preserve_outputs() {
         &["--validated-premises-only"][..],
         &["--timings", timing_path][..],
         &["--smt-headroom", "0"][..],
+        &["--smt-timeout-ms", "1"][..],
+        &["--smt-max-proof-slots", "1"][..],
     ] {
         let run = cli()
             .arg(&input)
@@ -273,6 +310,18 @@ fn validation_options_reject_conflicts_and_parse_errors_preserve_outputs() {
     assert!(status(&run, 2).contains("different paths"));
     let run = validate(&input, &output, &["--smt-headroom", "0"]);
     assert!(status(&run, 2).contains("requires --natural-deduction-smt"));
+    for (option, bad, diagnostic) in [
+        ("--smt-timeout-ms", "0", "positive integer"),
+        ("--smt-max-proof-slots", "-1", "unsigned integer"),
+    ] {
+        let run = validate(&input, &output, &[option, "1"]);
+        assert!(status(&run, 2).contains("requires --natural-deduction-smt"));
+        let backend = "--natural-deduction-smt";
+        let run = validate(&input, &output, &[backend, option, bad]);
+        assert!(status(&run, 2).contains(diagnostic));
+        let run = validate(&input, &output, &[backend, option, "1", option, "2"]);
+        assert!(status(&run, 2).contains("may be specified once"));
+    }
     for bad in ["-0.1", "NaN", "inf"] {
         let run = validate(
             &input,
